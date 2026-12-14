@@ -1,0 +1,6 @@
+/build/
+/adbx
+*.dex
+.DS_Store
+.idea/
+.vscode/
