@@ -4,6 +4,8 @@ import android.app.UiAutomation;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.Region;
+import android.os.SystemClock;
+import android.util.Log;
 import android.view.Display;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
@@ -68,7 +70,9 @@ final class Screen {
      */
     Tree read() throws AdbxError {
         Rect screen = size();
+        long start = SystemClock.uptimeMillis();
         List<Win> all = windows(screen);
+        long windowsMs = SystemClock.uptimeMillis() - start;
         int focusedIndex = focusedIndex(all);
         Win focused = all.get(focusedIndex);
         List<Win> printed = new ArrayList<>();
@@ -78,6 +82,7 @@ final class Screen {
                 printed.add(w);
             }
         }
+        Content.Limit limit = new Content.Limit();
         for (Win w : printed) {
             if (w.isIme()) {
                 continue;
@@ -91,9 +96,25 @@ final class Screen {
                 continue;
             }
             w.pkg = Node.str(root.getPackageName());
-            new Walk(w, screen, above(all, w)).visit(root, null, 0);
+            new Walk(w, screen, above(all, w), limit).visit(root, null, 0, 0);
         }
-        return new Tree(focused.id, printed);
+        if (limit.hit) {
+            Log.w(Main.TAG, "read stopped at " + Content.Limit.MAX_NODES + " nodes or depth "
+                    + Content.Limit.MAX_DEPTH + "; the rest counts as unreadable");
+        }
+        return new Tree(focused.id, printed, limit.nodes(), windowsMs);
+    }
+
+    /**
+     * Child {@code i} of {@code n}. Every tree read fetches children through here. The app sends
+     * up to 50 descendants along with each child, depth first: the order this walk asks for them,
+     * so most later calls are cache hits. Measured against the default (hybrid) order on HyperOS
+     * API 36: native pages read 25 to 30% faster, a Chrome page about the same. Adding
+     * FLAG_PREFETCH_UNINTERRUPTIBLE was as fast on native pages but 25% slower on the Chrome page
+     * (it also fetches off-screen web content the walk skips).
+     */
+    static AccessibilityNodeInfo child(AccessibilityNodeInfo n, int i) {
+        return n.getChild(i, AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_DEPTH_FIRST);
     }
 
     /** Index of the focused window in a top-first list. The printed windows are 0..index. */
@@ -134,18 +155,21 @@ final class Screen {
         private final Win win;
         private final Rect screen;
         private final Region above;
+        private final Content.Limit limit;
 
-        Walk(Win win, Rect screen, Region above) {
+        Walk(Win win, Rect screen, Region above, Content.Limit limit) {
             this.win = win;
             this.screen = screen;
             this.above = above;
+            this.limit = limit;
         }
 
-        void visit(AccessibilityNodeInfo n, Node parent, int depth) {
+        /** {@code depth} is the printed depth (kept ancestors), {@code level} the real one. */
+        void visit(AccessibilityNodeInfo n, Node parent, int depth, int level) {
             if (!n.isVisibleToUser()) {
                 return;
             }
-            Content c = Content.of(n);
+            Content c = Content.of(n, limit);
             if (c.partial) {
                 win.partial = true;
             }
@@ -159,12 +183,16 @@ final class Screen {
             }
             int count = n.getChildCount();
             for (int i = 0; i < count; i++) {
-                AccessibilityNodeInfo child = n.getChild(i);
+                if (!limit.take(level + 1)) {
+                    win.partial = true;
+                    return;
+                }
+                AccessibilityNodeInfo child = child(n, i);
                 if (child == null) {
                     win.partial = true;
                     continue;
                 }
-                visit(child, kept != null ? kept : parent, kept != null ? depth + 1 : depth);
+                visit(child, kept != null ? kept : parent, kept != null ? depth + 1 : depth, level + 1);
             }
         }
 

@@ -22,10 +22,6 @@ import java.util.List;
 
 /** Handles one request on the request thread. Everything here runs single-threaded. */
 final class Commands {
-    /** The pruned tree must stay the same this long to count as stable. */
-    private static final long STABLE_MS = 500;
-    private static final long BUDGET_MS = 5000;
-    private static final long SAMPLE_MS = 200;
     /** Below this a swipe cannot move far enough to scroll reliably. */
     private static final int MIN_SWIPE_SPAN = 200;
     /** wait polls at most this long; with the stable wait after it, it fits the client's 30 s. */
@@ -48,22 +44,6 @@ final class Commands {
         Reply(JSONObject json, Runnable onDelivered) {
             this.json = json;
             this.onDelivered = onDelivered;
-        }
-    }
-
-    private static final class Stable {
-        final Tree tree;
-        final boolean stable;
-        /**
-         * Set when the budget ran out and the final read failed: {@link #tree} is then an older
-         * read, not the current screen.
-         */
-        final AdbxError lastReadError;
-
-        Stable(Tree tree, boolean stable, AdbxError lastReadError) {
-            this.tree = tree;
-            this.stable = stable;
-            this.lastReadError = lastReadError;
         }
     }
 
@@ -97,10 +77,37 @@ final class Commands {
     private final Toasts toasts;
     private final String sha256;
     private int idleSeconds;
+    private final Settle<Tree> settle = new Settle<>(new Settle.Source<Tree>() {
+        @Override
+        public Tree read() throws AdbxError {
+            return Commands.this.read();
+        }
+
+        @Override
+        public boolean same(Tree a, Tree b) {
+            return a.sameAs(b);
+        }
+    }, new Settle.Clock() {
+        @Override
+        public long now() {
+            return SystemClock.uptimeMillis();
+        }
+
+        @Override
+        public void sleep(long ms) {
+            SystemClock.sleep(ms);
+        }
+    });
 
     /** Per action: did any input event or ACTION_SET_TEXT possibly reach the app. */
     private Input input;
     private boolean textSet;
+    private Timing timing;
+    /**
+     * The read this request matched selectors on: a second selector uses the same read, and so
+     * can the first stable wait while nothing has been injected yet.
+     */
+    private Settle.Seed<Tree> selectorRead;
 
     Commands(UiAutomation automation, Screen screen, Toasts toasts, String sha256, int idleSeconds) {
         this.automation = automation;
@@ -120,19 +127,24 @@ final class Commands {
             return new Reply(error("bad_request", "missing string field cmd", null), null);
         }
         String cmd = (String) cmdValue;
-        boolean action = cmd.equals("tap") || cmd.equals("scroll") || cmd.equals("fill") || cmd.equals("key")
-                || cmd.equals("swipe") || cmd.equals("pinch") || cmd.equals("hide_keyboard");
         input = new Input(automation);
         textSet = false;
+        selectorRead = null;
+        timing = Timing.enabled() ? new Timing(cmd) : null;
+        Reply reply = run(cmd, req);
+        if (timing != null) {
+            timing.log(reply.json, input);
+        }
+        return reply;
+    }
+
+    private Reply run(String cmd, JSONObject req) throws JSONException {
+        boolean action = cmd.equals("tap") || cmd.equals("scroll") || cmd.equals("fill") || cmd.equals("key")
+                || cmd.equals("swipe") || cmd.equals("pinch") || cmd.equals("hide_keyboard");
         try {
             if (!cmd.equals("hello")) {
                 // hello is how the client finds out the version; everything else must match it.
                 checkVersion(req);
-            }
-            if (action) {
-                // The node cache only follows accessibility events: check targets against
-                // current windows and nodes, as a snapshot would.
-                automation.clearCache();
             }
             switch (cmd) {
                 case "hello":
@@ -216,11 +228,11 @@ final class Commands {
     }
 
     private Reply snapshot() throws AdbxError, JSONException {
-        Stable s = waitStable();
-        refs.assign(s.tree);
+        Settle.Result<Tree> s = settle.await(null);
+        refs.assign(s.value);
         JSONObject json = ok(s.stable);
-        json.put("windows", s.tree.toJson());
-        return deliver(json, s.tree);
+        json.put("windows", s.value.toJson());
+        return deliver(json, s.value);
     }
 
     private Reply tap(JSONObject req) throws AdbxError, JSONException {
@@ -301,7 +313,8 @@ final class Commands {
             swipe(scrollRegion(container), dir);
             return finish(base, null, null);
         }
-        return scrollUntil(base, container, dir, until);
+        // Nothing injected yet: the read that found the container can start the first wait.
+        return scrollUntil(base, container, dir, until, selectorRead);
     }
 
     /**
@@ -310,38 +323,40 @@ final class Commands {
      * check is made on a stable tree: right after a swipe the list may still bounce (MIUI
      * overscroll), and a moving list never reads the same twice.
      */
-    private Reply scrollUntil(Tree base, Target container, String dir, Selector until)
+    private Reply scrollUntil(Tree base, Target container, String dir, Selector until, Settle.Seed<Tree> seed)
             throws AdbxError, JSONException {
         long deadline = SystemClock.uptimeMillis() + UNTIL_BUDGET_MS;
-        Stable cur = current(waitStable());
+        Settle.Result<Tree> cur = settle.await(seed);
         for (int swipes = 0; ; swipes++) {
-            if (until != null && !until.find(cur.tree).isEmpty()) {
+            if (until != null && !until.find(cur.value).isEmpty()) {
                 return respond(base, cur, null, null, until);
             }
             if (swipes == UNTIL_MAX_SWIPES || SystemClock.uptimeMillis() >= deadline) {
+                // A partly read screen cannot show that the content stopped moving.
+                String partial = cur.value.partial() ? " (part of the screen could not be read, so the end"
+                        + " of the content could not be detected)" : "";
                 if (until == null) {
                     throw new AdbxError("scroll_limit", "the screen still changed after " + count(swipes, "swipe")
-                            + "; run the command again to keep scrolling");
+                            + partial + "; run the command again to keep scrolling");
                 }
                 throw new AdbxError("not_found", until + " not found after " + count(swipes, "swipe")
-                        + "; run the command again to keep scrolling");
+                        + partial + "; run the command again to keep scrolling");
             }
             Region region;
             if (container != null) {
                 // Re-check and re-measure after every wait: a collapsing toolbar can move the list.
                 region = visibleRegion(check(container));
             } else {
-                region = focusedRegion(cur.tree.focusedId);
+                region = focusedRegion(cur.value.focusedId);
             }
             swipe(region, dir);
-            Stable after = current(waitStable());
-            if (after.tree.focusedId != cur.tree.focusedId) {
+            Settle.Result<Tree> after = settle.await(null);
+            if (after.value.focusedId != cur.value.focusedId) {
                 // Never keep swiping on a page the agent has not seen (a dialog, another app).
                 throw new AdbxError("page_changed", "the focused window changed after "
                         + count(swipes + 1, "swipe") + " while looking for " + until + "; run snapshot");
             }
-            // An unstable read cannot show that nothing moved.
-            if (cur.stable && after.stable && after.tree.sameAs(cur.tree) && after.tree.samePlaces(cur.tree)) {
+            if (unmoved(cur, after)) {
                 if (until == null) {
                     return respond(base, after, null, null, null);
                 }
@@ -353,16 +368,17 @@ final class Commands {
         }
     }
 
-    private Region scrollRegion(Target container) throws AdbxError {
-        return container != null ? visibleRegion(container) : focusedRegion();
+    /**
+     * Nothing moved: the same nodes in the same places, on two stable and complete reads. An
+     * unstable read cannot show it, nor can two partial reads that miss the same nodes.
+     */
+    private static boolean unmoved(Settle.Result<Tree> before, Settle.Result<Tree> after) {
+        return before.stable && after.stable && !before.value.partial() && !after.value.partial()
+                && after.value.sameAs(before.value) && after.value.samePlaces(before.value);
     }
 
-    /** A stable result whose tree is the current screen; an older tree is not acted on. */
-    private static Stable current(Stable s) throws AdbxError {
-        if (s.lastReadError != null) {
-            throw s.lastReadError;
-        }
-        return s;
+    private Region scrollRegion(Target container) throws AdbxError {
+        return container != null ? visibleRegion(container) : focusedRegion();
     }
 
     /**
@@ -404,7 +420,7 @@ final class Commands {
         Node node = t.node;
         // ACTION_SET_TEXT needs no touch, so the field may be scrolled off or under the keyboard,
         // but it must belong to the page the agent is looking at.
-        targetWindow(t, screen.windows(screen.size()));
+        targetWindow(t, windows(screen.size()));
         if (!node.info.isEditable() || !Screen.hasAction(node.info, AccessibilityAction.ACTION_SET_TEXT)) {
             throw new AdbxError("not_editable", t.label + " is not editable");
         }
@@ -439,7 +455,7 @@ final class Commands {
         return finish(base, null, null);
     }
 
-    private Reply keyboard() throws JSONException {
+    private Reply keyboard() throws AdbxError, JSONException {
         JSONObject json = new JSONObject();
         json.put("ok", true);
         json.put("keyboard", imeShown() ? "shown" : "hidden");
@@ -455,8 +471,8 @@ final class Commands {
         if (imeShown()) {
             input.key(KeyEvent.KEYCODE_BACK);
         }
-        Stable s = waitStable();
-        for (Win w : s.tree.windows) {
+        Settle.Result<Tree> s = settle.await(null);
+        for (Win w : s.value.windows) {
             if (w.isIme()) {
                 throw new AdbxError("keyboard_shown", "the keyboard is still shown"
                         + (input.dispatched ? " after back" : "") + "; run snapshot");
@@ -465,9 +481,12 @@ final class Commands {
         return respond(base, s, null, null, null);
     }
 
-    private boolean imeShown() {
-        for (Win w : screen.windows(screen.size())) {
-            if (w.isIme()) {
+    /** A keyboard window among the windows a snapshot prints: the focused one and those above. */
+    private boolean imeShown() throws AdbxError {
+        List<Win> all = windows(screen.size());
+        int focused = Screen.focusedIndex(all);
+        for (int i = 0; i <= focused; i++) {
+            if (all.get(i).isIme()) {
                 return true;
             }
         }
@@ -489,12 +508,12 @@ final class Commands {
             Shots.put(json, Shots.take(automation), format);
             return new Reply(json, null);
         }
-        Stable s = current(waitStable());
-        refs.assign(s.tree);
+        Settle.Result<Tree> s = settle.await(null);
+        refs.assign(s.value);
         JSONObject json = ok(s.stable);
-        json.put("windows", s.tree.toJson());
-        Shots.put(json, Shots.withRefs(Shots.take(automation), s.tree), format);
-        return deliver(json, s.tree);
+        json.put("windows", s.value.toJson());
+        Shots.put(json, Shots.withRefs(Shots.take(automation), s.value), format);
+        return deliver(json, s.value);
     }
 
     /**
@@ -514,9 +533,10 @@ final class Commands {
                 Tree cur = read();
                 last = unmet(sel, gone, cur);
                 if (last == null) {
-                    // The condition must hold on the current, settled screen, not an older read.
-                    Stable s = current(waitStable());
-                    last = unmet(sel, gone, s.tree);
+                    // The condition must still hold once the screen settles; the read that met it
+                    // is the first sample of that wait.
+                    Settle.Result<Tree> s = settle.await(new Settle.Seed<>(cur, readStart, SystemClock.uptimeMillis()));
+                    last = unmet(sel, gone, s.value);
                     if (last == null) {
                         return respond(base, s, null, null, gone ? null : sel);
                     }
@@ -530,7 +550,7 @@ final class Commands {
                 throw new AdbxError("wait_timeout", sel + " after " + timeout + " ms: " + last);
             }
             // The last read starts no later than the deadline.
-            SystemClock.sleep(Math.max(0, Math.min(readStart + SAMPLE_MS, deadline) - now));
+            SystemClock.sleep(Math.max(0, Math.min(readStart + Settle.SAMPLE_MS, deadline) - now));
         }
     }
 
@@ -549,23 +569,24 @@ final class Commands {
 
     /** After an action: wait for a stable tree, then answer with a diff or a full snapshot. */
     private Reply finish(Tree base, Node filled, String requested) throws AdbxError, JSONException {
-        return respond(base, waitStable(), filled, requested, null);
+        return respond(base, settle.await(null), filled, requested, null);
     }
 
     /**
      * Answers with a diff against {@code base} or a full snapshot of the stable tree, plus the
      * nodes {@code matched} finds in it (with their refs).
      */
-    private Reply respond(Tree base, Stable s, Node filled, String requested, Selector matched)
+    private Reply respond(Tree base, Settle.Result<Tree> s, Node filled, String requested, Selector matched)
             throws JSONException {
-        refs.assign(s.tree);
+        Tree tree = s.value;
+        refs.assign(tree);
         JSONObject json = ok(s.stable);
         if (filled != null && !filled.password) {
-            putFillResult(json, s.tree, filled, requested);
+            putFillResult(json, tree, filled, requested);
         }
         if (matched != null) {
             JSONArray nodes = new JSONArray();
-            for (Node n : matched.find(s.tree)) {
+            for (Node n : matched.find(tree)) {
                 nodes.put(n.toJson());
             }
             json.put("matches", nodes);
@@ -573,18 +594,18 @@ final class Commands {
         Diff diff = null;
         if (base == null) {
             json.put("view", "full");
-        } else if (base.focusedId != s.tree.focusedId) {
+        } else if (base.focusedId != tree.focusedId) {
             json.put("view", "page_changed");
         } else {
-            diff = Diff.compute(base, s.tree);
+            diff = Diff.compute(base, tree);
             json.put("view", diff == null ? "full" : "diff");
         }
         if (diff != null) {
             json.put("changes", diff.toJson());
         } else {
-            json.put("windows", s.tree.toJson());
+            json.put("windows", tree.toJson());
         }
-        return deliver(json, s.tree);
+        return deliver(json, tree);
     }
 
     /**
@@ -620,56 +641,35 @@ final class Commands {
     }
 
     /**
-     * Reads until the pruned tree has not changed for STABLE_MS, or the budget runs out. Only two
-     * successful reads in a row can count as quiet: a failed read drops the comparison base. Out of
-     * budget, the latest successful read is returned as unstable; with none at all, the last
-     * read's error is thrown.
-     */
-    private Stable waitStable() throws AdbxError {
-        long deadline = SystemClock.uptimeMillis() + BUDGET_MS;
-        Tree base = null;
-        Tree latest = null;
-        long since = 0;
-        AdbxError lastError = null;
-        while (true) {
-            long readStart = SystemClock.uptimeMillis();
-            Tree cur = null;
-            try {
-                cur = read();
-            } catch (AdbxError e) {
-                lastError = e;
-            }
-            long now = SystemClock.uptimeMillis();
-            if (cur == null) {
-                base = null;
-            } else {
-                latest = cur;
-                if (base != null && cur.sameAs(base)) {
-                    if (now - since >= STABLE_MS) {
-                        return new Stable(cur, true, null);
-                    }
-                } else {
-                    base = cur;
-                    since = now;
-                }
-            }
-            if (now >= deadline) {
-                if (latest != null) {
-                    return new Stable(latest, false, cur == null ? lastError : null);
-                }
-                throw lastError;
-            }
-            SystemClock.sleep(Math.max(0, readStart + SAMPLE_MS - now));
-        }
-    }
-
-    /**
      * The node cache is only invalidated by accessibility events, which may arrive late or not at
      * all, so every read starts from an empty cache. See docs/design.md "界面稳定的判定" for the cost.
      */
     private Tree read() throws AdbxError {
+        clearCache();
+        long start = SystemClock.uptimeMillis();
+        Tree tree = null;
+        try {
+            tree = screen.read();
+            return tree;
+        } finally {
+            if (timing != null) {
+                timing.read(SystemClock.uptimeMillis() - start, tree);
+            }
+        }
+    }
+
+    /**
+     * Empties the node and window cache. It returns false only when this connection has no cache
+     * at all, and then every query already goes to the app, so there is nothing stale to drop.
+     */
+    private void clearCache() {
         automation.clearCache();
-        return screen.read();
+    }
+
+    /** The current windows, top-most first; the window list is cached like nodes. */
+    private List<Win> windows(Rect size) {
+        clearCache();
+        return screen.windows(size);
     }
 
     private static boolean namesTarget(JSONObject req) {
@@ -693,7 +693,12 @@ final class Commands {
      * first. Only a single match is acted on; there is no guessing among several.
      */
     private Target find(Selector sel) throws AdbxError {
-        Tree tree = read();
+        if (selectorRead == null) {
+            long start = SystemClock.uptimeMillis();
+            Tree read = read();
+            selectorRead = new Settle.Seed<>(read, start, SystemClock.uptimeMillis());
+        }
+        Tree tree = selectorRead.value;
         List<Node> found = sel.find(tree);
         // Part of a partial tree could not be read: a match there is unknown.
         String partial = tree.partial() ? " (part of the screen could not be read)" : "";
@@ -718,12 +723,12 @@ final class Commands {
     private Target check(Target t) throws AdbxError {
         // refresh() bypasses the cache only for this node; merged children come from the cache,
         // which the read that found the target has just filled.
-        automation.clearCache();
+        clearCache();
         AccessibilityNodeInfo info = t.node.info;
         if (!info.refresh()) {
             throw new AdbxError("stale_ref", t.label + " is no longer on screen; run snapshot again");
         }
-        Content c = Content.of(info);
+        Content c = Content.of(info, new Content.Limit());
         if (c.partial || !t.node.shows(c)) {
             throw new AdbxError("target_changed", t.label + " content changed since it was read; run snapshot again");
         }
@@ -767,7 +772,7 @@ final class Commands {
     /** Visible region of a confirmed target with current window positions; never empty. */
     private Region visibleRegion(Target t) throws AdbxError {
         Rect size = screen.size();
-        List<Win> all = screen.windows(size);
+        List<Win> all = windows(size);
         Win win = targetWindow(t, all);
         AccessibilityNodeInfo info = t.node.info;
         if (!info.isVisibleToUser()) {
@@ -793,7 +798,7 @@ final class Commands {
     /** As {@link #focusedRegion()}; with {@code expectId}, the focused window must still be it. */
     private Region focusedRegion(Integer expectId) throws AdbxError {
         Rect size = screen.size();
-        List<Win> all = screen.windows(size);
+        List<Win> all = windows(size);
         Win w = all.get(Screen.focusedIndex(all));
         if (expectId != null && w.id != expectId) {
             throw new AdbxError("page_changed", "the focused window changed before the next swipe; run snapshot");

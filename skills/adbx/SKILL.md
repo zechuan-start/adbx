@@ -20,6 +20,9 @@ only what changed, so one command is usually one round trip.
   itself after 10 idle minutes.
 - The phone may be a real person's phone in use. Do not tap things that send, pay, delete or
   change settings unless the user asked for exactly that.
+- Never tap the system accessibility button menu (a `com.android.systemui` window with entries
+  like "点按相应功能即可开始使用" / "Tap a feature to start using it"): each entry turns an
+  accessibility service on or off.
 
 ## Reading the output
 

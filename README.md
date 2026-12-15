@@ -248,15 +248,17 @@ error target_changed: @kqm7 content changed since it was read; run snapshot agai
 - 小米系要打开 "USB 调试(安全设置)" (`persist.security.adbinput=1`), 否则点击报 `inject_denied`.
 - 企业管控机可能连 shell 注入也禁止, 用之前先测上面两项.
 - 别人的设备先跑 `adbx doctor`, 它覆盖 Android 版本, 小米的注入开关和 UiAutomation. 其他厂商的注入拦截它查不出来, 要看第一次 `tap` 是不是 `inject_denied`.
-- adbx 连接 UiAutomation 时要求系统不暂停其他无障碍服务 (TalkBack 等), 还没在开着无障碍服务的手机上验证过. 断开时系统会恢复连接时记下的旋转设置, 连接期间手动改的旋转设置可能被改回去.
+- adbx 开着时手机上其他无障碍服务 (TalkBack, 第三方无障碍应用) 照常工作, 已在开着第三方无障碍服务的手机上验证; `uiautomator dump` 运行期间会暂停它们. 断开时系统会恢复连接时记下的旋转设置, 连接期间手动改的旋转设置可能被改回去.
+- 开了无障碍悬浮按钮时, 它的菜单会出现在快照里 (`com.android.systemui` 窗口, "点按相应功能即可开始使用"). 点菜单里的条目会直接开关对应的无障碍服务, 不要点.
 
 已验证:
 
 | 日期 | 设备 | 系统 | uiautomator dump | input tap |
 |---|---|---|---|---|
 | 2026-12-14 | 小米 2312DRAABC | Android 15 (API 35), 澎湃 OS3.0.9, `persist.security.adbinput=1` | 通过, 单次 3 秒 | 通过 |
+| 2026-12-15 | 红米 23113RKC6C | Android 16 (API 36), 澎湃 OS3.0.307.0, `persist.security.adbinput=1` | 通过, 单次 3.1 秒 | 通过 |
 
-adbx 各项功能在这台上的验证结果见 [docs/design.md](docs/design.md) 的 "真机验证".
+adbx 各项功能在这两台上的验证结果见 [docs/design.md](docs/design.md) 的 "真机验证".
 
 ## 从源码构建
 

@@ -13,10 +13,15 @@ import java.util.Map;
 final class Tree {
     final int focusedId;
     final List<Win> windows;
+    /** Nodes fetched to build it and the time getWindows took, for {@link Timing}. */
+    final int visited;
+    final long windowsMs;
 
-    Tree(int focusedId, List<Win> windows) {
+    Tree(int focusedId, List<Win> windows, int visited, long windowsMs) {
         this.focusedId = focusedId;
         this.windows = windows;
+        this.visited = visited;
+        this.windowsMs = windowsMs;
     }
 
     boolean partial() {

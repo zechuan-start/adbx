@@ -51,6 +51,13 @@ find "$root/server/src" -name '*.java' > "$root/build/sources.txt"
 javac --release 8 -encoding UTF-8 \
     -cp "$android_jar" -d "$classes" @"$root/build/sources.txt"
 
+# Server logic without Android classes, tested with plain java.
+test_classes="$root/build/test-classes"
+rm -rf "$test_classes"
+javac --release 8 -encoding UTF-8 -d "$test_classes" \
+    "$root/server/src/adbx/Settle.java" "$root/server/src/adbx/AdbxError.java" "$root/server/test/adbx/"*.java
+java -cp "$test_classes" adbx.SettleTest
+
 find "$classes" -name '*.class' > "$root/build/classes.txt"
 "$d8" --release --min-api 34 --lib "$android_jar" --output "$root/build/dex" @"$root/build/classes.txt"
 mv "$root/build/dex/classes.dex" "$root/build/adbx-server.dex"

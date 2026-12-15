@@ -1,6 +1,7 @@
 package adbx;
 
 import android.app.UiAutomation;
+import android.graphics.Typeface;
 import android.os.Looper;
 import android.view.Display;
 
@@ -59,6 +60,17 @@ final class Hidden {
             }
             throw e;
         }
+    }
+
+    /**
+     * Loads the system fonts the way the zygote does. Apps get them from system_server when they
+     * start; an app_process has none, and drawing text then aborts the process in native code
+     * ("gDefaultTypeface == nullptr").
+     */
+    static void loadSystemFonts() throws ReflectiveOperationException {
+        Method load = Typeface.class.getDeclaredMethod("loadPreinstalledSystemFontMap");
+        load.setAccessible(true);
+        load.invoke(null);
     }
 
     static Display defaultDisplay() throws StartupError {

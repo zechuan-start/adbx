@@ -33,14 +33,39 @@ final class Content {
         this.partial = partial;
     }
 
-    static Content of(AccessibilityNodeInfo n) {
+    /**
+     * Bounds one read, so a huge or cyclic tree cannot exhaust the server: past either limit the
+     * rest is not fetched and counts as unreadable ({@code partial}), as a null child does.
+     */
+    static final class Limit {
+        /** Far deeper than real view hierarchies; a cycle reaches it quickly. */
+        static final int MAX_DEPTH = 256;
+        static final int MAX_NODES = 10_000;
+        private int nodes;
+        boolean hit;
+
+        /** Counts one more node to fetch at {@code depth}; false once a limit is passed. */
+        boolean take(int depth) {
+            if (depth > MAX_DEPTH || ++nodes > MAX_NODES) {
+                hit = true;
+                return false;
+            }
+            return true;
+        }
+
+        int nodes() {
+            return nodes;
+        }
+    }
+
+    static Content of(AccessibilityNodeInfo n, Limit limit) {
         String own = ownText(n);
         String desc = Node.str(n.getContentDescription());
         if (!mergeable(n, own, desc)) {
             return new Content(n, own, false, false);
         }
-        Merge merge = new Merge();
-        if (!merge.collect(n)) {
+        Merge merge = new Merge(limit);
+        if (!merge.collect(n, 1)) {
             return new Content(n, own, false, merge.partial);
         }
         String text = String.join(" | ", merge.parts);
@@ -83,12 +108,21 @@ final class Content {
     /** Collects visible descendants' text; stops at the first interactive descendant. */
     private static final class Merge {
         final List<String> parts = new ArrayList<>();
+        final Limit limit;
         boolean partial;
 
-        boolean collect(AccessibilityNodeInfo node) {
+        Merge(Limit limit) {
+            this.limit = limit;
+        }
+
+        boolean collect(AccessibilityNodeInfo node, int depth) {
             int count = node.getChildCount();
             for (int i = 0; i < count; i++) {
-                AccessibilityNodeInfo child = node.getChild(i);
+                if (!limit.take(depth)) {
+                    partial = true;
+                    return true;
+                }
+                AccessibilityNodeInfo child = Screen.child(node, i);
                 if (child == null) {
                     partial = true;
                     continue;
@@ -106,7 +140,7 @@ final class Content {
                 } else if (!desc.isEmpty()) {
                     parts.add(desc);
                 }
-                if (!collect(child)) {
+                if (!collect(child, depth + 1)) {
                     return false;
                 }
             }

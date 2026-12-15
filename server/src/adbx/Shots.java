@@ -32,11 +32,50 @@ final class Shots {
 
     /**
      * Draws a box and a ref label on every element that has a ref. Labels sit at the box's top
-     * left corner, so nested elements stack their labels there.
+     * left corner, so nested elements stack their labels there. Frees {@code shot}.
      */
-    static Bitmap withRefs(Bitmap shot, Tree tree) {
-        Bitmap out = shot.copy(Bitmap.Config.ARGB_8888, true);
-        shot.recycle();
+    static Bitmap withRefs(Bitmap shot, Tree tree) throws AdbxError {
+        try {
+            loadFonts();
+        } catch (AdbxError | RuntimeException e) {
+            shot.recycle();
+            throw e;
+        }
+        Bitmap out;
+        try {
+            out = shot.copy(Bitmap.Config.ARGB_8888, true);
+        } finally {
+            shot.recycle();
+        }
+        if (out == null) {
+            throw new AdbxError("screenshot_failed", "copying the screenshot to draw refs on failed");
+        }
+        try {
+            draw(out, tree);
+        } catch (RuntimeException e) {
+            out.recycle();
+            throw e;
+        }
+        return out;
+    }
+
+    /** Typeface.DEFAULT stays null until the system fonts are loaded; see Hidden.loadSystemFonts. */
+    private static void loadFonts() throws AdbxError {
+        if (Typeface.DEFAULT != null) {
+            return;
+        }
+        try {
+            Hidden.loadSystemFonts();
+        } catch (ReflectiveOperationException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            throw new AdbxError("screenshot_failed", "loading the system fonts to draw refs failed: " + cause);
+        }
+        if (Typeface.DEFAULT == null) {
+            throw new AdbxError("screenshot_failed", "no default font after loading the system fonts");
+        }
+    }
+
+    private static void draw(Bitmap out, Tree tree) {
         float density = Resources.getSystem().getDisplayMetrics().density;
         Paint box = new Paint();
         box.setStyle(Paint.Style.STROKE);
@@ -62,18 +101,21 @@ final class Shots {
                 canvas.drawText(n.ref, n.bounds.left + pad, n.bounds.top + pad - text.ascent(), text);
             }
         }
-        return out;
     }
 
     /** Puts the image as base64 PNG or JPEG, with its size, and frees the bitmap. */
     static void put(JSONObject json, Bitmap image, String format) throws AdbxError, JSONException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         boolean png = format.equals("png");
-        boolean ok = image.compress(png ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG,
-                png ? 100 : JPEG_QUALITY, bytes);
         int width = image.getWidth();
         int height = image.getHeight();
-        image.recycle();
+        boolean ok;
+        try {
+            ok = image.compress(png ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG,
+                    png ? 100 : JPEG_QUALITY, bytes);
+        } finally {
+            image.recycle();
+        }
         if (!ok) {
             throw new AdbxError("screenshot_failed", "encoding the screenshot as " + format + " failed");
         }

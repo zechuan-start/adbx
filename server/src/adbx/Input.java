@@ -26,6 +26,9 @@ final class Input {
      * injected.
      */
     boolean dispatched;
+    /** Time spent in inject calls and how many there were, for {@link Timing}. */
+    long injectMs;
+    int events;
 
     Input(UiAutomation automation) {
         this.automation = automation;
@@ -33,8 +36,8 @@ final class Input {
 
     void tap(int x, int y, long holdMs) throws AdbxError {
         long down = SystemClock.uptimeMillis();
-        send(touch(down, down, MotionEvent.ACTION_DOWN, x, y));
         try {
+            send(touch(down, down, MotionEvent.ACTION_DOWN, x, y));
             SystemClock.sleep(holdMs);
             send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y));
         } catch (AdbxError | RuntimeException e) {
@@ -49,10 +52,10 @@ final class Input {
      */
     void swipe(int fromX, int fromY, int toX, int toY, long holdMs, long durationMs) throws AdbxError {
         long down = SystemClock.uptimeMillis();
-        send(touch(down, down, MotionEvent.ACTION_DOWN, fromX, fromY));
         int x = fromX;
         int y = fromY;
         try {
+            send(touch(down, down, MotionEvent.ACTION_DOWN, fromX, fromY));
             SystemClock.sleep(holdMs);
             int steps = steps(durationMs);
             for (int i = 1; i <= steps; i++) {
@@ -77,9 +80,9 @@ final class Input {
     void pinch(int cx, int cy, int fromR, int toR, long durationMs) throws AdbxError {
         long down = SystemClock.uptimeMillis();
         int r = fromR;
-        send(touch(down, down, MotionEvent.ACTION_DOWN, cx - r, cy));
         int[] both = {cx - r, cy, cx + r, cy};
         try {
+            send(touch(down, down, MotionEvent.ACTION_DOWN, cx - r, cy));
             send(touch(down, SystemClock.uptimeMillis(), pointerAction(MotionEvent.ACTION_POINTER_DOWN), both));
             int steps = steps(durationMs);
             for (int i = 1; i <= steps; i++) {
@@ -109,29 +112,36 @@ final class Input {
 
     void key(int keyCode) throws AdbxError {
         long down = SystemClock.uptimeMillis();
-        send(key(down, down, KeyEvent.ACTION_DOWN, keyCode));
-        KeyEvent up = key(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode);
         try {
-            send(up);
+            send(key(down, down, KeyEvent.ACTION_DOWN, keyCode));
+            send(key(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode));
         } catch (AdbxError | RuntimeException e) {
-            // The key may still be held down for the system: release it once more, then report.
-            try {
-                send(up);
-            } catch (AdbxError | RuntimeException retry) {
-                Log.w(Main.TAG, "key up retry failed: " + retry);
+            if (dispatched) {
+                // The key may be held down for the system: release it once more, then report.
+                try {
+                    send(key(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode));
+                } catch (AdbxError | RuntimeException retry) {
+                    Log.w(Main.TAG, "key up retry failed: " + retry);
+                }
             }
             throw e;
         }
     }
 
+    /** Injects and then recycles {@code event}: the caller owns injected events. */
     private void send(InputEvent event) throws AdbxError {
         boolean ok;
+        long start = SystemClock.uptimeMillis();
         try {
             ok = automation.injectInputEvent(event, true);
         } catch (SecurityException e) {
             // Rejected by the permission check, before anything was injected.
             throw new AdbxError("inject_denied", "input injection denied: " + e.getMessage()
                     + " (on Xiaomi enable \"USB debugging (Security settings)\")");
+        } finally {
+            injectMs += SystemClock.uptimeMillis() - start;
+            events++;
+            recycle(event);
         }
         dispatched = true;
         if (!ok) {
@@ -139,15 +149,29 @@ final class Input {
         }
     }
 
-    /** Best effort after a failure mid-gesture; the original failure is what gets reported. */
+    /**
+     * Best effort after a failed gesture, once any event may have reached the system (a denied
+     * first press reached nothing). The original failure is what gets reported.
+     */
     private void cancel(long down, int... xy) {
+        if (!dispatched) {
+            return;
+        }
+        MotionEvent event = touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, xy);
         try {
-            MotionEvent event = touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, xy);
             if (!automation.injectInputEvent(event, true)) {
                 Log.w(Main.TAG, "touch cancel returned false");
             }
         } catch (RuntimeException e) {
             Log.w(Main.TAG, "touch cancel failed", e);
+        } finally {
+            event.recycle();
+        }
+    }
+
+    private static void recycle(InputEvent event) {
+        if (event instanceof MotionEvent) {
+            ((MotionEvent) event).recycle();
         }
     }
 
