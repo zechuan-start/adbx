@@ -2,7 +2,7 @@
 
 给 AI agent 用的安卓真机操作命令行. 作用类似 [agent-device](https://github.com/callstack/agent-device) 的 Android 部分, 但不往手机装任何 APK: 手机端是一个用 `app_process` 运行的 dex, 电脑端是一个 Go 单文件命令.
 
-状态: 只有设计, 还没有功能代码.
+状态: 第一版已实现, 要求 Android 14 (API 34) 及以上 (原因见 "界面稳定的判定"). 2026-12-14 在小米 API 35 上跑通 `open`, `snapshot`, `tap` (含 `--long` 和坐标), `scroll`, `fill` (中文, 清空), `key`, `close`, 空闲退出和版本升级. 各项验证结果见 "首次真机验证".
 
 ## 为什么做
 
@@ -26,10 +26,10 @@
 ### server 常驻
 
 - 不每条命令重新启动 `app_process`. 原因: 冷启动加连接 UiAutomation 每次约 0.5 到 1 秒, 而 `uiautomator dump` 实测单次 3 秒.
-- 启动: `adb shell` 里用 `CLASSPATH=/data/local/tmp/adbx-server.dex nohup app_process / <主类> <dex sha256> <空闲秒数> </dev/null >/dev/null 2>&1 &` 后台运行, stdin, stdout, stderr 都断开. 启动它的 shell 退出后进程能否存活, 列入首次真机验证.
-- 就绪: UiAutomation 已连接, 窗口配置已生效 (见 "创建 UiAutomation"), 事件监听已注册, 这些全部完成后才开始监听 socket. 所以 `hello` 成功就代表可以用. Go 轮询 `hello` 直到成功或超时.
-- 日志只写 logcat (tag `adbx`), 不写文件. `open` 启动失败时报 `server_start_failed`, 附上本次启动时间之后的 `adbx` 和 `AndroidRuntime` 日志. Java 入口之前的失败 (比如找不到主类) 只会出现在后者.
-- 空闲退出: 连续 N 秒没有请求, server 按下面的退出顺序退出, 避免 agent 忘了 `close` 时一直占着 UiAutomation (见 "主要风险"). 默认 10 分钟, `open --idle <时长>` 修改, `--idle 0` 关闭. 处理请求期间不计时.
+- 启动: `adb shell` 里用 `CLASSPATH=/data/local/tmp/adbx-server.dex nohup app_process / --nice-name=adbx adbx.Main <dex sha256> <空闲秒数> </dev/null >/dev/null 2>&1 & echo $!` 后台运行, stdin, stdout, stderr 都断开. 进程名是 `adbx`. 启动它的 shell 退出后进程仍然存活 (已真机验证).
+- 就绪: UiAutomation 已连接, 窗口配置已生效 (见 "创建 UiAutomation"), 事件监听已注册, 这些全部完成后才开始监听 socket. 所以 `hello` 成功就代表可以用. Go 每 100 ms 轮询一次 `hello`, 最多 10 秒 (这 10 秒单独计时, 在命令总共 30 秒之内; 用完 10 秒报 `server_start_failed`, 用完 30 秒报 `timeout`); 每 300 ms 用 `kill -0 <pid>` 查一次进程, 进程已经退出就立刻报失败, 不等满 10 秒. 查进程时 adb 自己出错报 adb 的错误码, 不当成进程已退出.
+- 日志只写 logcat (tag `adbx`), 不写文件. 进程名也是 `adbx`, 所以运行时自己的日志 (GC, ICU 等) 也用这个 tag. `open` 启动失败时报 `server_start_failed`, 附上本次启动时间之后的 `adbx` 和 `AndroidRuntime` 日志. Java 入口之前的失败 (比如找不到主类) 只会出现在后者.
+- 空闲退出: 连续 N 秒没有请求, server 按下面的退出顺序退出, 避免 agent 忘了 `close` 时一直占着 UiAutomation (见 "主要风险"). 默认 10 分钟, `open --idle <时长>` 修改 (整秒, 最大 2147483647 秒), `--idle 0` 关闭. 处理请求期间不计时. 用 `elapsedRealtime` 计时, 手机深度睡眠的时间也算: 锁屏睡过 10 分钟, 醒来就退出.
 - 对已经在跑的同版本 server 执行 `open --idle`, 通过 `hello` 更新它的空闲时间, `hello` 返回实际生效的值.
 - 退出顺序 (`shutdown` 和空闲退出相同): 停止接受新连接, 断开 UiAutomation, 回复成功 (只有 `shutdown` 需要), 进程退出. Go 收到 `shutdown` 的成功回复时, UiAutomation 已经释放.
 
@@ -41,7 +41,8 @@
 2. 起一个 `HandlerThread` (它自己会 `Looper.prepare()`, 不要在它里面再准备主 Looper).
 3. `new UiAutomation(handlerThread.getLooper(), new UiAutomationConnection())`.
 4. `connect(FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)`. 无参的 `connect()` 等于 `connect(0)`, 会暂停手机上其他无障碍服务 (TalkBack, App 用到的无障碍功能), 对照 SDK 源码注释确认.
-5. 配置窗口读取: 先 `getServiceInfo()` 拿到原配置, 在原 flags 上追加 `FLAG_RETRIEVE_INTERACTIVE_WINDOWS`, 再 `setServiceInfo()`. 不能新建配置或直接覆盖 flags, 否则会丢掉 `UiAutomationConnection` 默认带的 `FLAG_REPORT_VIEW_IDS` (资源 id), `FLAG_INCLUDE_NOT_IMPORTANT_VIEWS` 和事件订阅. 设置后重新读取确认标记都在, `setServiceInfo` 出错只写日志不抛异常, 所以不确认就不算就绪.
+5. 配置窗口读取: 先 `getServiceInfo()` 拿到原配置, 在原 flags 上追加 `FLAG_RETRIEVE_INTERACTIVE_WINDOWS`, 再 `setServiceInfo()`. 不能新建配置或直接覆盖 flags, 否则会丢掉 `UiAutomationConnection` 默认带的 `FLAG_REPORT_VIEW_IDS` (资源 id), `FLAG_INCLUDE_NOT_IMPORTANT_VIEWS` 和事件订阅. 设置后重新读取确认标记都在, `setServiceInfo` 出错只写日志不抛异常, 所以不确认就不算就绪. 测试机上原 flags 是 `0x10012`, 追加后 `0x10052`.
+6. 等 `getWindows()` 第一次返回非空 (最多 3 秒). 真机上刚设置完的一小段时间里窗口列表是空的, 不等的话第一次 `snapshot` 会报 `no_focused_window`.
 
 线程分工:
 
@@ -52,7 +53,8 @@
 隐藏 API:
 
 - 构造函数, `UiAutomationConnection`, `connect(int)`, `disconnect()` 都是隐藏 API, 不在 `android.jar` 里, 用反射调用. 这些反射集中在一个小的 Java 适配类里.
-- 外部 dex 在 `app_process` 里能否反射访问它们, 是**待验证的运行前提**: 系统自带的 `uiautomator.jar` 能调用, 不等于外部 dex 也能. 失败时 `open` 分阶段报告: 类不存在, 方法不存在, 访问被拒, 连接超时.
+- 外部 dex 在 `app_process` 里反射访问它们: 测试机 (小米 API 35) 上可以, 连接约 30 ms. 其他 ROM 和 API 版本仍要逐台验证. 失败时 server 在 logcat 写明阶段 (`api_level` (低于 API 34), `class_not_found`, `method_not_found`, `access_denied`, `connect_timeout`, `connect_failed`, `service_info`, `windows`, `display`), `open` 把日志附在 `server_start_failed` 里. 另一个 UiAutomation 已连接时 (比如 `uiautomator dump` 正在跑) 是 `connect_failed: ... already registered!`.
+- 屏幕尺寸用隐藏的 `DisplayManagerGlobal.getRealDisplay(0)` 取 `Display`, 每次读树时 `getRealSize`, 跟随旋转. 系统 uiautomator 的 dump 也是这么取的.
 - 依据: 2026-12-14 反编译测试机 (小米, API 35) 的 `uiautomator.jar`, 调用的就是这个 `(Looper, IUiAutomationConnection)` 构造函数; SDK 源码 API 33, 35, 36 都有它. 它标了 deprecated, 固定用 `DEFAULT_DISPLAY`, 手机单屏够用. 哪天某个 API 版本删掉它, 再换 `(Context, IUiAutomationConnection)` 版本.
 - 不需要 Context, 不需要 `ActivityThread`.
 
@@ -61,9 +63,12 @@
 - 手机端监听抽象 unix socket `adbx`.
 - 不用 `adb forward`. Go 直接连本机 adb server, 按 adb host 协议发两次请求: 先 `host:transport:<serial>`, 再 `localabstract:adbx`. 每次请求都是 4 位十六进制长度前缀加内容, 都要读 `OKAY` 或 `FAIL` 加错误信息. 之后就是到手机 socket 的原始字节流. 没有端口分配, 没有转发要清理, 多设备也不会端口冲突.
 - 每条命令开头确定一次 adb server 地址和设备, 后面的推送, 启动, 通信都用这同一个结果:
-  - adb server 地址默认 `127.0.0.1:5037`, 也认 adb 自己的环境变量 (具体变量和优先级以本机 platform-tools 为准, 实现时核对). 调 `adb` 命令时用 `-H` / `-P` 传同一个地址.
-  - 设备: 用 `-s` 或 `ANDROID_SERIAL`. 都没给时发一次 `host:devices`, 恰好一台状态为 `device` 的才自动选, 之后都用它的 serial.
+  - adb server 地址和 adb 客户端的优先级一致: `ADB_SERVER_SOCKET` (只支持 `tcp:` 形式: `tcp:PORT`, `tcp:HOST:PORT`, `tcp:[IPv6]:PORT`), 其次 `ANDROID_ADB_SERVER_ADDRESS` / `ANDROID_ADB_SERVER_PORT`, 都没有时 `127.0.0.1:5037`. 调 `adb` 命令时用 `-H` / `-P` 传同一个地址.
+  - 设备: 用 `-s` 或 `ANDROID_SERIAL`. 都没给时发一次 `host:devices`, 恰好一台状态为 `device` 的才自动选, 之后都用它的 serial. 离线或未授权的设备不算 (测试机旁边常挂着一个离线的无线调试设备).
 - 错误分开报告: adb server 连不上 (`adb_unreachable`), 没有设备, 多台设备, 设备离线或未授权 (`device_error`), 手机端 server 没在运行 (`server_not_running`). 都不自动启动, 不自己猜.
+- 手机上没人监听 `adbx` 时, adb 对 `localabstract:adbx` 回 `FAIL closed` (已真机验证), 只有这一种算 `server_not_running`. 这一步的其他 `FAIL`: 信息里有 `device` 的 (比如中途 `device offline`) 报 `device_error`, 其余报 `adb_error`, 都带原始信息. 所以 `close` 只在确认没有 server 时才说 `server not running`.
+- 连上之后没收到响应就断开, 说明 server 中途关闭或崩溃, 报 `internal`, 动作可能已经执行.
+- 超时: 连接的截止时间取自命令的 30 秒 context. socket 截止时间先到时 (context 的计时还没标记) 也算 `timeout`, 不报成别的错.
 - 推送 dex 和执行 `adb shell` 仍然调 `adb` 命令, 只有数据流走直连.
 
 ### 连接鉴权
@@ -73,7 +78,7 @@
 - server 对每个连接, 在读请求之前取 `LocalSocket.getPeerCredentials().getUid()`, 只接受 2000 (shell) 和 0 (root). 其他 uid, 以及取不到凭据时, 直接关闭并写 logcat.
 - 信任边界: 信任设备上的 shell 和 root 身份. 拿到的是直接对端进程 (经 adb 进来时是 adbd) 的身份, 不是电脑上 Go 进程的身份. 第一版不做额外的认证协议.
 - `hello` 里的 dex sha256 只用于版本比较, 不当身份凭证.
-- 测试机上经 adbd 进来的连接实际是哪个 uid, 列入首次真机验证.
+- 测试机上 adbd 以 `shell` 身份运行, 经它进来的连接被接受, 即 uid 2000.
 
 ### dex 部署和版本
 
@@ -90,9 +95,9 @@
 | 命令 | 作用 |
 |---|---|
 | `adbx open [--idle 10m]` | 按需推送 dex, 启动 server (已是同版本则复用并更新空闲时间), 等 `hello` 成功 |
-| `adbx snapshot [--full]` | 精简文字控件树, 可交互控件带 `@ref`; `--full` 不截断长文字 |
+| `adbx snapshot [--full]` | 精简文字控件树, 每个节点带 `@ref` (被挡住的除外); `--full` 不截断长文字 |
 | `adbx tap [--long] @ref` / `adbx tap [--long] X Y` | 往控件可见区域或给定坐标注入触摸, `--long` 为长按, 等界面稳定, 返回差异 |
-| `adbx scroll [@ref] up\|down` | 在控件可见区域内 (不给 ref 时整个屏幕) 注入一次滑动, 等界面稳定, 返回差异 |
+| `adbx scroll [@ref] up\|down` | 在控件可见区域内 (不给 ref 时焦点窗口的可见区域) 注入一次滑动, 等界面稳定, 返回差异 |
 | `adbx fill @ref 文本` | 用 `ACTION_SET_TEXT` 替换输入框全部文字, 支持中文; `fill @ref ""` 清空. 等界面稳定, 返回差异 |
 | `adbx key back\|enter\|home` | 注入按键, 等界面稳定, 返回差异 |
 | `adbx close` | 让 server 断开 UiAutomation 并退出; 确认没在运行时提示并以 0 退出 |
@@ -116,88 +121,100 @@
 2. 找不到焦点窗口 (一般是正在切换页面) 时返回 `no_focused_window`, 不去猜.
 3. 焦点窗口的根节点读不到 (`getRoot()` 返回 null) 时, 在等待预算内重读, 一直读不到返回 `root_unavailable`. 层级更高的窗口读不完整 (根节点或部分子节点为 null) 时, 窗口标 `[partial]`. 读取失败不当成节点全部消失, 不完整的树不当差异基准.
 4. 键盘窗口不展开按键, 只输出一行 `# keyboard`. 输入走 `fill`, 收起键盘用 `key back`.
-5. 状态栏和导航栏不输出: 不是焦点窗口的系统窗口, 并且是贴着屏幕上边或下边的窄条. 用位置判断, 不靠窗口名字 (各家 ROM 名字不同). 不过滤的话状态栏时间每分钟都变, 每次差异里都有它. 小米上要真机确认这条规则. 不输出, 但它们的区域仍参与遮挡判断.
-6. toast 的窗口如果也出现在窗口列表里, 跳过 (toast 走事件, 见 "toast").
-7. 每个窗口输出一行标题 `# <窗口标题> (<包名>)`, 标题为空时只写包名. 带包名是为了让 agent 一眼看出前台 App 换没换, 不用另外跑 `dumpsys`.
+5. 状态栏和导航栏不输出: 不是焦点窗口的系统窗口 (`TYPE_SYSTEM`), 并且是贴着屏幕上边或下边, 高度不超过屏幕 1/10 的窄条. 用位置判断, 不靠窗口名字 (各家 ROM 名字不同). 不过滤的话状态栏时间每分钟都变, 每次差异里都有它. 不输出, 但它们的区域仍参与遮挡判断. 小米上已确认: 状态栏 (0 到 111 px, systemui) 和手势导航条 (2332 到 2400 px, miui.home) 都是 `TYPE_SYSTEM`, 都被这条规则过滤.
+6. toast 不用特殊处理: 测试机上 toast 显示期间窗口列表没有变化 (toast 不可触摸, 不进无障碍窗口列表). toast 走事件, 见 "toast".
+7. 每个窗口输出一行标题 `# "<窗口标题>" (<包名>)`, 标题为空时只写包名, 都为空时写 `# window <id>`. 带包名是为了让 agent 一眼看出前台 App 换没换, 不用另外跑 `dumpsys`.
+8. 输出顺序: 焦点窗口在前, 比它高的窗口按层级从低到高跟在后面 (所以键盘行在最后).
 
 ### 快照: 节点
 
 - 保留的节点: 可交互 (clickable, long-clickable, editable, checkable, scrollable), 或有 text / content-desc.
+- 不可见的节点 (`isVisibleToUser()` 为 false) 和它的子树不输出, 和系统 `uiautomator dump` 一样. 否则 ViewPager 的屏外页, 列表里滚出屏幕还没回收的项都会混进来.
 - 纯布局容器 (不可交互也没文字) 不输出, 子节点上提一层, 缩进表示层级.
-- 合并文字: 可点击节点自己没有 text / desc, 里面也没有别的可交互节点时, 把里面的文字用 ` | ` 拼成它的文字, 子节点不再单独输出. 列表项因此一行就够.
-- 只有可交互, 并且没被挡住的节点带 ref (遮挡见 "动作: 点在哪里"). 不输出坐标, 省 token.
+- 合并文字: 可点击或可长按的节点 (不可编辑, 不可滚动) 自己没有 text / desc, 里面 (只看可见的) 也没有别的可交互节点时, 把里面每个节点的文字 (没有文字就用描述) 用 ` | ` 拼成它的文字, 子节点不再单独输出. 列表项因此一行就够.
+- 输出的节点都带 ref, 只有判定为 `[covered]` 的不带 (遮挡见 "动作: 点在哪里"). 不输出坐标, 省 token.
+  - ref 的意思是 "可以点这里", 不是 "App 声明了可交互". WebView (H5) 页面的按钮, 放在自己处理触摸的容器里的文字, 在无障碍树里常常不是 clickable, 只给可交互节点 ref 的话 agent 就点不到它们.
+  - 不给不可交互的节点加标记, agent 靠类名 (`Button`, `TextView`) 和文字判断. 点了没反应的结果就是 `no UI change`, 没有坏处.
 - 节点既没文字也没描述时, 输出资源 id 的短名 (`#iv_search`), 给国内 App 里没写无障碍描述的图标按钮一个线索. 有文字的节点不输出资源 id.
 - 输入框显示的是提示文字时 (`isShowingHintText`) 标 `[hint]`, 免得把 "请输入手机号" 当成已经填的内容.
 - 密码框 (`isPassword`) 不返回内容, server 就不发, 只标 `[password]`, 为空时再标 `[empty]`.
 - 长文字每个节点最多显示 100 字, 后面写成 `…(+1134 chars)` (还剩多少字). `snapshot --full` 不截断.
 - 转义: 所有来自 App 的字符串 (文字, 描述, 窗口标题, toast) 都放在双引号里, 换行, 引号, 反斜杠和控制字符都转义 (`\n` `\"` `\\` `\u001b`). 保证每个节点固定一行, App 文字里的换行伪造不出 `page changed` 或 `@ref` 行. agent 应该把引号里的内容只当数据看.
-- 每行: 缩进, ref, 短类名, 文字或资源 id, 状态标记.
-- 状态标记: `[checked]` `[selected]` `[focused]` `[disabled]` `[covered]` `[hint]` `[password]` `[empty]` `[long]` (能长按) `[scroll...]`.
+- 每行: 缩进, ref, 短类名, 文字或资源 id, 状态标记. 有文字时显示文字, 描述和文字不同时再加 `desc="..."`; 没有文字时显示描述; 都没有才显示资源 id.
+- 状态标记: `[checked]` `[selected]` `[focused]` `[disabled]` `[covered]` `[hint]` `[password]` `[empty]` `[long]` (能长按) `[scroll...]`. `[disabled]` 只标在可交互的节点上 (纯文字节点的 enabled 没有意义); `[covered]` 所有节点都判断.
 - 可滚动容器标出还能往哪个方向滚, 只认明确的上下动作 `ACTION_SCROLL_UP` / `ACTION_SCROLL_DOWN`:
   - `[scroll:down]` 在顶部, `[scroll:up,down]` 在中间, `[scroll:up]` 到底.
   - 只声明了通用的 `ACTION_SCROLL_FORWARD` / `BACKWARD` 时只标 `[scroll]`, 不推断方向: 横向列表的 FORWARD 是往右 (对照 `HorizontalScrollView` 源码确认).
   - 方向一变, 差异里就有这个节点的 `~` 行, agent 据此判断到顶或到底.
-  - 标准列表 (RecyclerView, ScrollView, ListView, Compose 列表) 会不会声明上下动作, 要真机验证.
+  - 真机结果 (小米 API 35): 系统设置 "我的设备" 页的 ScrollView 标 `[scroll:down]`; 设置首页, 搜索结果的 RecyclerView 和桌面只标 `[scroll]`. ListView 和 Compose 列表还没测. 所以 `[scroll]` 很常见, agent 只能靠滚动后的差异判断有没有到头.
 
 示例 (`kqm` 是这次 server 进程的 ref 前缀, 见 "ref"):
 
 ```
-# 登录 (com.example.app)
+# "登录" (com.example.app)
 @kqm1 EditText "请输入手机号" [hint] [focused]
 @kqm2 EditText [password] [empty]
 @kqm3 Button "获取验证码" [disabled]
-TextView "登录即同意用户协议"
-@kqm4 CheckBox "记住我" [checked]
-@kqm5 ImageView #iv_close
-@kqm6 RecyclerView [scroll:down]
-  @kqm7 LinearLayout "张三 | 晚上一起吃饭吗 | 14:20" [long]
+@kqm4 TextView "登录即同意用户协议"
+@kqm5 CheckBox "记住我" [checked]
+@kqm6 ImageView #iv_close
+@kqm7 RecyclerView [scroll:down]
+  @kqm8 LinearLayout "张三 | 晚上一起吃饭吗 | 14:20" [long]
 # keyboard
 ```
 
 ### ref
 
-- 格式 `@<前缀><序号>`. 前缀是 server 每次启动时随机生成的 3 个小写字母, 序号在本进程内递增, 不重复使用. server 重启后旧 ref 的前缀对不上, 一律 `stale_ref`, 不会撞上新进程里同号的控件.
+- 格式 `@<前缀><序号>`. 前缀是 server 每次启动时随机生成的 3 个小写字母, 序号在本进程内递增, 不重复使用. server 重启后旧 ref 的前缀一般对不上, 报 `stale_ref`. 前缀只有 26³ = 17576 种, 新旧进程碰巧同前缀 (约 1/17576) 时旧 ref 可能查到新进程里同号的控件, 这时还有动作前的内容比对 (下面第 2 步) 兜着, 内容也一样才会执行.
 - 跨快照保持不变: 控件身份用 `AccessibilityNodeInfo` 的 `equals` / `hashCode` (只比 windowId 和 sourceNodeId, 对照源码确认). 上一次交付的树里已有的控件, 在新树里复用原来的 ref.
-- 只保存两棵树: 上一次交付给电脑的, 和正在读的. 消失的控件释放引用, 不为进程里出现过的所有控件保存 ref, 避免常驻时内存一直涨.
+- 只保存两棵树: 上一次交付给电脑的, 和正在读的. "交付" 指响应完整写到 socket 上: 写失败 (客户端已超时断开) 时 ref 和差异基准都不变, 这次的 toast 也留给下一次响应. 消失的控件释放引用, 不为进程里出现过的所有控件保存 ref, 避免常驻时内存一直涨.
 - 快照里每个节点的内容 (类名, 文字, 合并后的文字, 资源 id, 状态) 单独保存. `refresh()` 会改写节点对象本身, 它得到的结果只用于本次确认, 不改写差异基准.
 - ref 不在上一次交付的树里时返回 `stale_ref`, 不去猜对应的新控件.
-- 带 ref 的动作执行前再确认一遍, 防止快照之后界面已经变了 (比如有人手动切页面, 滚动列表):
+- 带 ref 的动作执行前再确认一遍, 防止快照之后界面已经变了 (比如有人手动切页面, 滚动列表). 确认前先 `clearCache()`, 和读树一样只看当前状态:
   1. 对节点调 `refresh()`, 返回 false (控件已不在界面上, 对照源码确认) 时报 `stale_ref`.
-  2. 比对内容: 类名, 文字或描述 (合并过文字的节点重读子节点再拼), 资源 id 和快照里的不一样时报 `target_changed`. 列表滚动时系统会把同一个控件拿去显示别的内容, `refresh()` 仍然成功, 只能靠比对内容发现. 位置变了但内容没变是允许的.
-  3. 控件禁用时报 `disabled`, 不做无意义的注入.
-  4. 用刷新后的位置重新算点击位置和遮挡 (见下一节), 不用快照时记下的位置.
+  2. 比对内容: 类名, 文字或描述, 资源 id 和快照里的不一样时报 `target_changed`. 快照和确认用同一段代码算节点内容 (合并文字, 密码框不给文字都一样), 合并时有子节点读不到也报 `target_changed`. 列表滚动时系统会把同一个控件拿去显示别的内容, `refresh()` 仍然成功, 只能靠比对内容发现. 位置变了但内容没变是允许的.
+  3. 可交互的控件禁用时报 `disabled`, 不做无意义的注入. 是否可交互按刷新后的节点算, 纯文字节点不查这一项, 和快照里 `[disabled]` 的规则一致.
+  4. 控件所在的窗口必须还在, 并且是焦点窗口或比它高的窗口 (也就是快照会输出的窗口). 窗口没了报 `stale_ref`; 窗口掉到新的焦点窗口后面 (比如快照之后弹出了对话框) 报 `covered`. `fill` 也查这一项.
+  5. 用刷新后的位置重新算点击位置和遮挡 (见下一节), 不用快照时记下的位置.
 
 ### 动作: 点在哪里
 
-- 可见区域 = 节点的 `getBoundsInScreen` ∩ 屏幕 ∩ 所属窗口的可触摸区域 (`AccessibilityWindowInfo.getRegionInScreen`, API 33 起有), 并要求 `isVisibleToUser()`. 再减去层级更高的窗口 (包括没输出的状态栏, 导航栏和键盘) 的区域.
+- 可见区域 = 节点的 `getBoundsInScreen` ∩ 屏幕 ∩ 所属窗口的可触摸区域 (`AccessibilityWindowInfo.getRegionInScreen`), 并要求 `isVisibleToUser()`. 再减去层级更高的窗口 (包括没输出的状态栏, 导航栏和键盘) 的区域.
 - 点击位置取可见区域里的一点, 优先中心. 可见区域为空时报 `not_visible`; 节点本身可见但整块被更高窗口挡住时报 `covered`, 快照里标 `[covered]` 且不给 ref.
-- 滑动单独处理, 不沿用点击的中心点: 滑动路径在控件的可见区域 (已减去键盘, 导航栏等更高窗口) 里计算, 起点和终点都在区域内. 可见区域太矮, 做不了一次有效滑动时报 `not_visible`.
+- 可见区域不是一个矩形时, 中心不在区域里就取区域里面积最大的矩形的中心.
+- 滑动单独处理, 不沿用点击的中心点: 滑动路径在控件的可见区域 (已减去键盘, 导航栏等更高窗口) 里计算, 起点和终点都在区域内. 找区域里最长的一段连续竖线: 区域是按纵向排好的一条条横带, 侧边的悬浮按钮会把一条横带切成左右两块, 单看一块都很矮, 但按钮旁边的竖线可以从上贯穿到下. 候选的 x 是区域外接矩形的中线和每一块的中线, 对每个 x 把上下相接的块连起来, 取最长的一段. 沿这条线从 3/4 高度滑到 1/4 高度 (或反过来), 距离是这段长度的一半. 最长的一段也短于 200 px 时报 `not_visible`.
 - 识别不了的情况: 同一个窗口内部的遮罩层, 底部弹出面板, 自定义的触摸分发. 无障碍信息表达不了这些, adbx 不承诺一定点中目标.
+- 看不到或点不了的情况 (在一个业务 App 上实测):
+  - 控件自己处理触摸, 没标 clickable, 文字是画出来的: 底部导航栏的 4 个 tab 在树里只有不可点击, 没有文字和资源 id 的 RelativeLayout 和 ImageView, 快照里完全没有. 只能截图后 `tap X Y`, 或者 App 给它们加 `contentDescription` 和 clickable.
+  - WebView (H5) 页面: 网页里的按钮不是 clickable 节点, 只是带文字的节点. 现在所有输出的节点都有 ref, 可以直接 `tap @ref` 点文字中心.
 
 ### 动作和等待
 
-- `tap @ref` 和 `tap X Y` 走同一条路: 往坐标注入触摸. 不用 `ACTION_CLICK`, 它在自定义控件上经常不生效.
-- `tap --long` 同一条路, 按下后停一段时间再抬起. 时长比系统长按阈值稍长 (约 0.8 到 1 秒), 读系统设置还是写死, 实现时定.
-- `scroll` 也是注入滑动, 不用 `ACTION_SCROLL_*` 动作, 理由同 tap. 不给 ref 时用整个屏幕. `up` 表示看上面的内容 (手指往下拖), `down` 相反.
+- `tap @ref` 和 `tap X Y` 走同一条路: 往坐标注入触摸 (按下 50 ms 后抬起). 不用 `ACTION_CLICK`, 它在自定义控件上经常不生效. `tap X Y` 在屏幕外报 `bad_request`.
+- `tap --long` 同一条路, 按住 1 秒再抬起. 写死, 不读系统设置: 读设置要 Context, 1 秒已经超过默认阈值 (400 ms) 和无障碍里的 "中" 档. 用户把长按延迟设成 "长" (1.5 秒) 时会失效.
+- `scroll` 也是注入滑动, 不用 `ACTION_SCROLL_*` 动作, 理由同 tap. 不给 ref 时用焦点窗口的可见区域 (不是整个屏幕, 免得从键盘或导航栏上起手). `up` 表示看上面的内容 (手指往下拖), `down` 相反.
+- 滑动: 300 ms 内分 10 步移动, 到终点后停 100 ms 再抬起, 抬起时没有速度, 不触发惯性滚动. 这样每次滚动的距离可预期 (约半个可见区域), 前后两屏有重叠, 不会跳过列表项.
+- 触摸事件用手指工具类型 (`TOOL_TYPE_FINGER`), 来源 `SOURCE_TOUCHSCREEN`, 每个事件都同步注入 (`injectInputEvent(event, true)`).
 - 下拉刷新不单独做命令: 列表已在顶部 (没有 `up` 方向) 时再 `scroll up`, **可能**触发下拉刷新, 也可能只是边缘回弹. 刷新有没有触发, 有没有完成, adbx 判断不了 (刷新圈一般不在控件树里, 数据要等网络), 不报 "刷新成功". agent 看差异, 没变化就隔一会儿再 `snapshot`.
 - 注入: 每个注入事件 (按下, 移动, 抬起, 按键按下和抬起) 都检查 `injectInputEvent` 的返回值.
-  - 返回 false (它内部吞掉 `RemoteException` 时也返回 false, 对照源码确认) 报 `inject_failed`.
-  - 抛 `SecurityException` 报 `inject_denied` (小米没开 "USB 调试(安全设置)" 时就是这个).
-  - 按下已成功, 后面的事件失败时, 补发触摸取消 (`ACTION_CANCEL`) 或按键抬起, 不报成功.
+  - 返回 false 报 `inject_failed`. false 不代表事件没送到: 它内部吞掉 `RemoteException` 时返回 false, 同步等待目标处理超时也返回 false (事件可能已经分发), 所以这时 `dispatched` 为 true.
+  - 抛 `SecurityException` 报 `inject_denied` (小米没开 "USB 调试(安全设置)" 时就是这个). 这是注入前的权限检查, 事件确定没送出.
+  - 按下之后, 后面的事件失败 (返回 false 或抛任何运行时异常) 时, 补发触摸取消 (`ACTION_CANCEL`) 或再发一次按键抬起, 补发失败写日志, 报原来的错误, 不报成功.
   - 注入成功只说明系统收下了事件, 不代表业务操作成功.
 - `fill`:
-  - 执行前检查: 控件禁用报 `disabled`; 不可编辑 (`isEditable`) 或没声明 `ACTION_SET_TEXT` 报 `not_editable`.
-  - `performAction(ACTION_SET_TEXT)` 返回 false 报 `set_text_failed`.
-  - 返回 true 也不代表输入框里就是请求的文字: 输入框可能限制长度, 过滤字符或自动格式化 (`setText` 会走 `InputFilter`, 对照 `TextView` 源码确认). 界面稳定后读回实际内容, 和请求不一致时输出一行 `text differs: "<实际内容>"`. 密码框读不了, 不比对. 不自动重填.
+  - 执行前检查: ref 确认 (见 "ref", 包括窗口检查); 控件禁用报 `disabled`; 不可编辑 (`isEditable`) 或没声明 `ACTION_SET_TEXT` 报 `not_editable`. 不要求可见: `ACTION_SET_TEXT` 不靠触摸, 输入框被键盘挡住或滚出屏幕也能填.
+  - `performAction(ACTION_SET_TEXT)` 返回 false 报 `set_text_failed`. 它等应用回复超时也返回 false, 文字可能已经设上, 所以 `dispatched` 为 true.
+  - 返回 true 也不代表输入框里就是请求的文字: 输入框可能限制长度, 过滤字符或自动格式化 (`setText` 会走 `InputFilter`, 对照 `TextView` 源码确认). 读回用的是这次返回的那棵稳定的树 (按控件身份找到输入框), 和 agent 看到的是同一时刻; 和请求不一致时输出一行 `text differs: "<实际内容>"`. 输入框不在这棵树里 (滚出屏幕, 页面已经切走) 时读不回来, 输出一行 `text not verified: field is no longer on screen`. 密码框读不了, 不比对. 不自动重填.
 - tap, scroll, fill, key 都在动作完整结束后开始等界面稳定 (见下一节), 再返回结果.
-- 动作前没交付过树时, server 先读一次作为差异的基准.
+- 动作前没交付过树时 (刚 `open` 完就动作), 动作后给完整快照 (`view` 为 `full`), 不给差异: agent 没见过前面的树, 差异对它没用.
 
 ### 差异和完整快照
 
 差异比的是控件本身 (和 ref 同一套身份), 所有保留下来的节点都参与, 不只是有 ref 的.
 
-- `+` 新增的节点, `-` 消失的节点 (带它原来的内容, 纯文字节点没有 ref, 只给 ref 也看不出少了什么), `~` 文字或状态变了的节点 (带新内容).
-- server 按界面从上到下排好顺序, 每条带所属窗口.
+- `+` 新增的节点, `-` 消失的节点 (带它原来的内容和原来的 ref; 只给 ref 的话 agent 得回头翻快照才知道少了什么), `~` 文字或状态变了的节点 (带新内容).
+- server 按界面从上到下排好顺序, 每条带所属窗口. 差异行不缩进, 看不出层级; 要层级就 `snapshot`.
+- 列表滚动后, 滚进来的项通常是新的控件实例, 拿到新 ref; 原来的项消失, 原来的 ref 失效.
 
 什么时候不给差异, 给完整快照:
 
@@ -206,9 +223,9 @@ TextView "登录即同意用户协议"
 3. 以上都不是: 给差异. 没有任何变化时输出 `no UI change`.
 
 ```
-+ TextView "验证码已发送"
++ @kqm11 TextView "验证码已发送"
 ~ @kqm3 Button "59s" [disabled]
-- TextView "请输入手机号"
+- @kqm4 TextView "登录即同意用户协议"
 ```
 
 ### 界面稳定的判定
@@ -216,9 +233,11 @@ TextView "登录即同意用户协议"
 稳定的定义: **精简后的树连续 500 ms 不变**. 最长等 5 s, 这是等待预算. 都是初始值, 真机上再调, 第一版不做成命令参数 (要等更久时 agent 再 `snapshot`).
 
 - 动作完整结束后开始计时: 长按从抬起算, 滑动从最后一个事件算.
-- 定时读精简后的树 (初始间隔 200 ms) 比较内容, 不依赖无障碍事件. 返回前至少有一次真正的读取. 事件第一版只用来收 toast, 真机测出读树成本后再考虑用事件减少读取.
-- UiAutomation 有节点缓存, 靠无障碍事件失效, 也有 `clearCache()` (对照源码确认). 事件晚到时, 读到的可能是缓存里的旧数据. 每次读之前要不要 `clearCache()`, 等真机测出它对正确性和耗时的影响再定.
-- 单次读树可能阻塞 (系统单次交互最长等 5 s). 不打断正在进行的读取. 超出预算后用最后一次完整读取的结果返回, 标 `unstable`; 一次完整读取都没有时按 "快照: 读哪些窗口" 第 3 条处理.
+- 定时读精简后的树 (每 200 ms 开始一次, 上一次没读完就读完再开始) 比较内容, 不依赖无障碍事件. 返回前至少有一次真正的读取. 事件第一版只用来收 toast.
+- 比较的是: 焦点窗口, 每个输出窗口的标题, 包名, 是否 partial, 以及每个节点的身份, 层级和内容 (类名, 文字, 描述, 资源 id, 状态标记).
+- 一次读取失败 (找不到焦点窗口, 根节点为 null) 时, 丢掉比较基准: 之后要重新有两次成功读取结果相同, 并且间隔满 500 ms, 才算稳定.
+- UiAutomation 有节点缓存, 靠无障碍事件失效, 也有 `clearCache()` (对照源码确认). 事件晚到或者不发时, 读到的是缓存里的旧数据. **每次读树前都 `clearCache()`**, 正确性优先. `clearCache()` 是 API 34 才有的公开方法 (SDK 源码 API 33 里没有), 这就是最低要求 Android 14 的原因: 更早的版本要另找清缓存的办法, 第一版不做. server 启动时检查版本, 低于 34 在 `api_level` 阶段失败. 代价 (测试机, 设置首页约 150 个节点): 用缓存读一遍约 20 ms, 清缓存后约 400 ms. 实测 `snapshot` 端到端 0.7 到 1.1 秒, 动作 1.4 到 2.4 秒 (含页面切换).
+- 单次读树可能阻塞 (系统单次交互最长等 5 s). 不打断正在进行的读取. 超出预算后用最近一次成功读取的结果返回, 标 `unstable`; 一次完整读取都没有时按 "快照: 读哪些窗口" 第 3 条处理.
 - `snapshot` 也按同一规则等, 所以每次至少 500 ms. 这样 agent 用 `am start` 打开页面后马上 `snapshot`, 不会拿到切换到一半的页面.
 - 超时不算失败: 动作已经做了, 结果带 `"stable": false`, 文字输出一行 `unstable`.
 
@@ -240,36 +259,37 @@ toast 不在控件树里, 从无障碍事件拿.
 
 - 依据 (对照 SDK 源码 `android.widget.ToastPresenter.trySendAccessibilityEvent` 确认): toast 显示时系统发 `TYPE_NOTIFICATION_STATE_CHANGED` 事件, 类名 `android.widget.Toast`, 带弹 toast 的 App 包名, 文字由 toast 的 View 填充. Android 11 起系统代为显示的文字 toast 和 App 自己显示的自定义 toast 都走这里.
 - 通知也用同一种事件, 只收类名是 `android.widget.Toast` 的, 不碰通知.
-- server 一直收事件, toast 连同收到的时间进队列. 每个成功响应 (snapshot 和所有动作) 都带上 "上次返回以来出现的 toast", 然后清空. 提交后 toast 晚出现时, 下一次 `snapshot` 也能看到.
+- server 一直收事件, toast 连同收到的时间进队列 (最多 20 条, 超出丢最早的并计数). 每个成功响应 (snapshot 和所有动作) 都带上队列里的 toast, 响应完整写出后才把这些从队列删掉; 写失败时留给下一次响应. 组响应到写完之间新来的 toast 不受影响. 提交后 toast 晚出现时, 下一次 `snapshot` 也能看到.
 - 这些 toast 不一定是这次命令引起的, 所以带相对时间 (相对响应时刻), agent 自己判断.
 - 自定义 toast 可能没有可读文字, 这时输出 `toast <no text> (...)`, 不伪造内容.
 - 队列最多 20 条, 超出丢最旧的, 响应里写明丢了几条.
 - Snackbar 不是 toast, 是 App 页面里的控件, 正常出现在树和差异里.
 - 拿不到: server 启动之前弹出的 toast.
-- 要真机确认: 小米 HyperOS 是否还发这个事件.
+- 事件里的多段文字用 ` | ` 拼起来. 小米 HyperOS 上已确认会发这个事件, 文字带着 App 名, 比如 `toast "您已处于开发者模式，无需进行此操作。 | 设置" (com.android.settings, 0.6s ago)`.
 
 ### 并发和手动操作
 
 - 多台设备: 每台跑自己的 server, Go 按 serial 连接, 互不影响.
-- 一台手机一次只处理一条请求. 请求线程正在处理时, 新连接直接回 `busy`, 不排队. 排队会让超时退出的客户端的请求在之后才执行, agent 以为失败重试一次, 结果提交两次.
+- 一台手机一次只处理一条请求. 请求线程正在处理时, 新连接直接回 `busy`, 不排队. `busy` 是在读请求之前回的, 请求没被接收, 一定没执行. 普通并发下客户端能收到 `busy` (已真机验证); 客户端还在写很长的请求时能不能完整收到, 没专门验证. 排队会让超时退出的客户端的请求在之后才执行, agent 以为失败重试一次, 结果提交两次.
 - 一台手机同一时间只给一个 agent 用. 差异基准是 "上一次交付的树", 不分请求来源.
-- 动作请求失败时, 响应带 `dispatched` 说明动作有没有执行:
-  - `false`: 动作没执行 (`stale_ref`, `target_changed`, `covered`, `disabled` 等), 可以修正后重试.
-  - `true`: 至少有一个事件已经注入或 `ACTION_SET_TEXT` 已经执行, 但之后失败了 (比如注入中途失败, 或动作后读树得到 `root_unavailable`). 动作可能已经生效, agent 应该先 `snapshot`, 不要直接重试.
+- 动作请求失败时, 响应带 `dispatched` 说明动作有没有执行. 取值偏保守:
+  - `false`: 确定没执行 (`stale_ref`, `target_changed`, `covered`, `disabled`, `inject_denied` 等), 可以修正后重试.
+  - `true`: 执行了或可能执行了: 至少有一次注入调用已经返回 (不论返回值), 或已经调了 `ACTION_SET_TEXT`, 之后失败 (比如注入中途失败, 动作后读树得到 `root_unavailable`, 组响应出错). agent 应该先 `snapshot`, 不要直接重试.
+  - 没有这个字段的失败 (`busy`, 请求本身读不了或不是合法 JSON) 都发生在接收请求之前, 等于 `false`.
 - Go 端每条命令总超时 30 s, 超时报 `timeout`. 这时动作是否执行未知, 提示 agent 先 `snapshot` 再决定. 因为不排队, 超时后不会再有排着的旧请求冒出来执行, 只有超时时正在处理的那一条会做完.
 - 有人同时手动操作手机时: 带 ref 的动作有执行前确认 (见 "ref"); `tap X Y`, 不带 ref 的 `scroll` 和 `key` 没有这层保护. 差异里会混进手动造成的变化, adbx 分不清.
 
 ## 输出
 
 - adbx 自己加的固定词 (标记, 提示, 错误信息) 全用英文, App 的文字一律在转义后的双引号里 (见 "快照: 节点"). 英文固定词也更省 token.
-- 成功的结果写 stdout. 失败写 stderr, 一行 `error <code>: <message>`; 动作已执行后才失败的加 `(action dispatched)`.
+- 成功的结果写 stdout. 失败写 stderr, 一行 `error <code>: <message>`; `dispatched` 为 true 的加 `(the action may have run; run snapshot before retrying)`.
 - 第一版只有这一种文字格式, 不做 `--json`.
 
 结果从上到下的结构 (snapshot 和动作一样):
 
 1. toast 行: `toast "提交成功" (com.example.app, 1.2s ago)`, 有丢弃时加一行 `(3 earlier toasts dropped)`;
 2. 没稳定时一行 `unstable`;
-3. `fill` 读回不一致时一行 `text differs: "..."`;
+3. `fill` 读回不一致时一行 `text differs: "..."`, 读不回来时一行 `text not verified: field is no longer on screen`;
 4. snapshot: 完整快照. 动作: `page changed` 加完整快照, 完整快照, 差异, 或 `no UI change` (见 "差异和完整快照").
 
 ```
@@ -279,7 +299,7 @@ toast "验证码已发送" (com.example.app, 0.4s ago)
 
 $ adbx tap @kqm9
 page changed
-# 首页 (com.example.app)
+# "首页" (com.example.app)
 @kqm10 EditText "搜索" [hint]
 ...
 
@@ -300,13 +320,14 @@ Go 这边产生的错误码 (和 server 的错误码同一套格式, 见 "协议
 | code | 含义 |
 |---|---|
 | `adb_unreachable` | 连不上本机 adb server |
-| `device_error` | 没有设备, 多台设备没指定, 设备离线或未授权. message 写明是哪种 |
+| `device_error` | 没有设备, 多台设备没指定, 设备离线或未授权 (包括连手机 socket 时才发现的). message 写明是哪种 |
 | `adb_error` | `adb` 命令 (推送, shell) 返回错误, message 原样带上 |
 | `server_not_running` | 连不上手机上的 `localabstract:adbx` |
 | `server_start_failed` | `open` 启动后等不到 `hello`, message 附失败阶段和本次启动的日志 |
 | `timeout` | 单条命令超过 30 s, 动作是否执行未知 |
+| `internal` | 连上 server 后没收到响应就断开 (server 中途关闭或崩溃), 响应不是合法 JSON, 成功响应缺了该有的字段 (比如动作结果没有 `view`, 或 `view`, `op` 是不认识的值; 不会当成 `no UI change`), 或结果写 stdout 失败. 动作可能已经执行 |
 
-## 协议 (初稿)
+## 协议
 
 一行一个 UTF-8 JSON. Go 每次命令建一个连接, 发一个请求, 读一个响应, 然后关闭. `--full` 的快照可能很长, Go 按行读取时不能用 `bufio.Scanner` 默认的 64 KiB 单行上限.
 
@@ -325,7 +346,7 @@ Go 这边产生的错误码 (和 server 的错误码同一套格式, 见 "协议
 {"cmd":"shutdown"}
 ```
 
-`hello` 的 `idle_exit` 可选, 给了就更新空闲退出时间 (秒, 0 表示关闭).
+`hello` 的 `idle_exit` 可选, 给了就更新空闲退出时间 (秒, 0 表示关闭). 整数字段只接受 JSON 整数.
 
 响应:
 
@@ -340,7 +361,10 @@ tap, scroll, fill, key:
 {"ok":true,"stable":true,"toasts":[...],"toasts_dropped":0,"view":"diff","changes":[{"op":"add","window":1,"node":{...}}]}
 {"ok":true,"stable":true,"toasts":[...],"toasts_dropped":0,"view":"full","windows":[...]}
 {"ok":true,"stable":true,"toasts":[...],"toasts_dropped":0,"view":"page_changed","windows":[...]}
-fill 读回不一致时多一个 "fill_actual":"..."
+fill 读回不一致时多一个 "fill_actual":"...", 读不回来时多一个 "fill_unverified":true
+
+shutdown:
+{"ok":true}
 
 失败:
 {"ok":false,"code":"stale_ref","message":"...","dispatched":false}
@@ -348,37 +372,54 @@ fill 读回不一致时多一个 "fill_actual":"..."
 
 - `view`: `diff` 时给 `changes`, `full` 和 `page_changed` 时给 `windows`. `changes` 为空数组就是 `no UI change`.
 - `changes` 每项: `op` (`add`, `remove`, `change`), `window` (窗口 id), `node` (`remove` 时是消失前的内容). server 已按界面从上到下排好.
-- `dispatched` 只在动作请求失败时出现.
+- `dispatched` 只在动作请求 (tap, scroll, fill, key) 被接收后失败时出现, 含义见 "并发和手动操作".
 - toast: `{"text":"提交成功","pkg":"com.example.app","ago_ms":1200}`, 没有可读文字时 `text` 为空字符串.
 - 窗口: `{"id":1,"type":"app","title":"...","pkg":"...","partial":false,"nodes":[...]}`. `type`: `app`, `system`, `ime` (键盘, `nodes` 为空), `other` (无障碍浮层, 分屏分隔条等).
-- 节点: `ref` (可交互且没被挡住时才有), `depth`, `cls`, `text` (完整, 合并后的文字也放这里, 密码框不给), `desc`, `rid` (资源 id 短名), `flags`.
+- 节点: `ref` (没被挡住时才有), `depth`, `cls`, `text` (完整, 合并后的文字也放这里, 密码框不给), `desc`, `rid` (资源 id 短名), `flags` (字符串数组, 如 `"checked"`, `"scroll:up,down"`). 空的 `text`, `desc`, `rid`, `flags` 省略.
 
 server 错误码 (message 用英文):
 
 | code | 含义 |
 |---|---|
-| `bad_request` | JSON 不合法或缺字段 |
+| `bad_request` | JSON 不合法, 缺字段 (包括没有 `cmd`), 或字段类型不对 (比如 `long` 不是布尔值) |
 | `unknown_cmd` | 不认识的 cmd |
-| `busy` | 正在处理别的请求 |
+| `busy` | 正在处理别的请求, 这条没被接收, 没执行 |
 | `stale_ref` | ref 不在上一次交付的树里, 前缀不是本进程的, 或控件已不在界面上 |
 | `target_changed` | ref 对应的控件内容和快照时不一样了 |
 | `disabled` | 目标控件被禁用 |
 | `not_visible` | 控件没有可用的可见区域 |
-| `covered` | 控件被层级更高的窗口挡住 |
+| `covered` | 控件被层级更高的窗口挡住, 或所在窗口已经在焦点窗口后面 |
 | `no_focused_window` | 找不到有输入焦点的窗口 |
 | `root_unavailable` | 焦点窗口的根节点在等待预算内一直读不到 |
 | `not_editable` | fill 的目标不可编辑或不支持 `ACTION_SET_TEXT` |
 | `set_text_failed` | `ACTION_SET_TEXT` 返回 false |
-| `inject_failed` | `injectInputEvent` 返回 false |
+| `inject_failed` | `injectInputEvent` 返回 false (事件可能已送到) |
 | `inject_denied` | 注入时 SecurityException |
 | `internal` | 其他异常, message 带异常类名和信息 |
 
 ## 目录
 
 ```
-*.go                 Go 命令, package main 放仓库根目录. 先不拆 cmd/ 和 internal/, 需要时再拆
-server/src/          手机端 Java 源码 (隐藏 API 的反射集中在一个适配类)
-scripts/build.sh     生成 dex 到 build/, 再 go build, 装到 ~/.local/bin/adbx
+main.go              命令行解析, 退出码
+adb.go               adb server 地址, 选设备, adb host 协议, 调 adb 命令
+client.go            一次请求一个连接, 响应结构
+server.go            open / close: 版本比较, 部署 dex, 启动, 等 hello
+format.go            文字输出: 转义, 截断, 快照和差异
+format_test.go       格式, 参数解析, 输出写失败的单元测试
+client_test.go       响应结构检查, ADB_SERVER_SOCKET 解析的单元测试
+server/src/adbx/     手机端 Java 源码
+  Main.java          入口: 主 Looper, HandlerThread, 连接 UiAutomation, 配置窗口读取
+  Hidden.java        隐藏 API 的反射, 只在这一个类里
+  Server.java        socket, 对端 uid 检查, busy, 空闲退出, shutdown
+  Commands.java      各命令, 动作前确认, 等稳定, 选差异还是完整快照
+  Screen.java        读窗口和精简树, 遮挡和可见区域
+  Content.java       节点内容 (类名, 文字, 合并文字, 是否可交互), 快照和动作前确认共用
+  Win.java Node.java Tree.java   窗口, 节点, 树
+  Refs.java          ref 分配和查找 (只保存上一次交付的树)
+  Diff.java          节点差异
+  Input.java         注入触摸和按键
+  Toasts.java        toast 事件队列
+scripts/build.sh     生成 dex 到 build/, 再 go vet, go test, go build, 装到 ~/.local/bin/adbx
 build/               构建产物 (gitignore), go:embed 从这里取 dex
 ```
 
@@ -386,9 +427,9 @@ build/               构建产物 (gitignore), go:embed 从这里取 dex
 
 只有一步: `scripts/build.sh`. 它依次:
 
-1. 用 JDK 17 的 `javac` 编译 `server/src` 到 Java 8 字节码, classpath 是 `$ANDROID_HOME/platforms/android-35/android.jar`;
-2. 用 `$ANDROID_HOME/build-tools/36.1.0/d8` (d8 一般不在 PATH 上) 转成 `build/adbx-server.dex`;
-3. `go build` 装到 `~/.local/bin/adbx`, 用 `command -v adbx` 验证.
+1. 用 JDK 17 的 `javac --release 8` 编译 `server/src`, `$ANDROID_HOME/platforms/android-35/android.jar` 放在 classpath 上. 不能放 bootclasspath: android.jar 里的 `LambdaMetafactory` 没有 `metafactory`, javac 编译 lambda 会失败;
+2. 用 `$ANDROID_HOME/build-tools/36.1.0/d8 --min-api 34` (d8 一般不在 PATH 上) 转成 `build/adbx-server.dex`;
+3. `go vet`, `go test`, 然后 `go build` 装到 `~/.local/bin/adbx`, 用 `command -v adbx` 验证.
 
 android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑别的版本.
 
@@ -407,35 +448,46 @@ android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑
 ## 主要风险
 
 - 同一时间只能有一个 UiAutomation 连接: adbx 开着时, `uiautomator dump`, Maestro, agent-device 都会冲突, 反过来也一样. 所以 `open` 和 `close` 保持显式, 不在其他命令里自动启动 server, 并且有空闲退出.
-- 影响用户的无障碍服务: 用 `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` 连接, 避免暂停 TalkBack 等服务. 小米上实际效果待验证.
+- 影响用户的无障碍服务: 用 `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` 连接, 避免暂停 TalkBack 等服务. 测试机没有开启任何无障碍服务, 实际效果还没验证.
 - 影响用户的旋转设置: `UiAutomationConnection` 断开时会恢复连接时记下的旋转设置 (对照源码确认), 连接期间用户手动改的旋转设置可能被改回去.
-- 隐藏 API: 外部 dex 能否反射访问待验证; 构造函数是 deprecated 的, 目前只在小米 API 35 上确认过系统自己在用. 其他 ROM 和 API 版本要逐台验证.
+- 隐藏 API: 外部 dex 反射访问在小米 API 35 上可以; 构造函数是 deprecated 的. 其他 ROM 和 API 版本要逐台验证.
 - 节点缓存: 读到旧数据的可能见 "界面稳定的判定".
 - 同一窗口内部的遮挡识别不了, 见 "动作: 点在哪里".
-- ART 可能在 `/data/local/tmp` 下给 dex 生成 oat 等文件, 违反 "手机上只放一个 dex". 第一次跑通后检查 `/data/local/tmp`, 有新增文件再处理.
+- ART 在 `/data/local/tmp` 下给 dex 生成 oat 等文件: 测试机上多次启动后检查过, 没有新增文件 (`dalvik-cache` 目录是别的工具早就建的, 里面没有 adbx 的东西).
 
-## 开工前待定
+## 待定
 
-- 协议字段名是初稿, 写 server 时最终确定, 改了同步这里.
-- 等待的初始值 (500 ms 不变, 最长 5 s, 采样间隔 200 ms) 在真机上调.
-- 每次读树前要不要 `clearCache()`, 真机测完再定.
+- 等待的参数 (500 ms 不变, 最长 5 s, 采样间隔 200 ms) 目前在设置类页面上够用, 遇到网络页面, 动画多的页面再调.
+- 长按时长写死 1 秒, 见 "动作和等待".
 
 ## 首次真机验证
 
-开工后按这个顺序验证, 结果补进本文件.
+2026-12-14, 小米 2312DRAABC, API 35, 澎湃 OS3.0.9. 测试页面: 系统桌面, 系统设置 (首页, 蓝牙, 我的设备, 搜索).
 
-| 优先级 | 验证内容 | 通过标准 |
-|---|---|---|
-| P0 | 外部 dex 创建, 连接, 断开 UiAutomation | 反射调用成功; 退出后 `uiautomator dump` 能正常用 |
-| P0 | 其他无障碍服务和旋转设置 | 明确连接期间和退出后的实际影响 |
-| P0 | 后台存活和空闲退出 | 启动它的 shell 退出后仍能通信; 退出后 UiAutomation 已释放 |
-| P0 | LocalSocket 对端身份 | 经 adbd 进来的连接实际 uid 和设计一致 |
-| P0 | 手动切页面, RecyclerView 复用 | 旧 ref 不会操作到已换内容的控件 (`stale_ref` 或 `target_changed`) |
-| P0 | 动作中断和超时 | 并发时回 `busy`; 失败响应的 `dispatched` 正确 |
-| P1 | 中文, 清空, 长度限制, 自动格式化 | `fill` 能准确报告实际内容 |
-| P1 | 键盘, 弹窗, 同窗口遮罩 | 遮挡判断符合预期, 识别不了的情况和文档一致 |
-| P1 | 连续快照和大列表 | 测出读树耗时, 缓存影响和常驻内存 |
-| P1 | toast 和异步页面变化 | 能看到晚到的 toast 和变化, 不误报成功 |
+| 优先级 | 验证内容 | 通过标准 | 结果 |
+|---|---|---|---|
+| P0 | 外部 dex 创建, 连接, 断开 UiAutomation | 反射调用成功; 退出后 `uiautomator dump` 能正常用 | 通过. 连接约 30 ms; `close` 和空闲退出后 `uiautomator dump` 正常 |
+| P0 | 其他无障碍服务和旋转设置 | 明确连接期间和退出后的实际影响 | 未验证: 测试机没开无障碍服务; 旋转设置连接前后都是自动旋转, 没观察到变化, 但没有专门测连接期间手动改旋转 |
+| P0 | 后台存活和空闲退出 | 启动它的 shell 退出后仍能通信; 退出后 UiAutomation 已释放 | 通过. `open --idle 5s` 后约 6 秒退出, logcat 有 `UiAutomation disconnected` |
+| P0 | LocalSocket 对端身份 | 经 adbd 进来的连接实际 uid 和设计一致 | 通过. adbd 以 shell 运行, 连接被接受; 拒绝其他 uid 的分支没有实测 |
+| P0 | 手动切页面, RecyclerView 复用 | 旧 ref 不会操作到已换内容的控件 (`stale_ref` 或 `target_changed`) | 通过. 快照后用 `input swipe` 手动滚动, 滚出屏幕的旧 ref 都报 `stale_ref`; 还在屏幕上的旧 ref 按新位置点中 |
+| P0 | 动作中断和超时 | 并发时回 `busy`; 失败响应的 `dispatched` 正确 | `busy` 通过; 动作前失败 (`stale_ref`, `not_editable`, 坐标越界) 的 `dispatched` 为 false. 注入中途失败和 30 秒超时没有实测 |
+| P1 | 中文, 清空, 长度限制, 自动格式化 | `fill` 能准确报告实际内容 | 中文和清空通过; 长度限制和自动格式化没有实测 |
+| P1 | 键盘, 弹窗, 同窗口遮罩 | 遮挡判断符合预期, 识别不了的情况和文档一致 | 键盘窗口正确输出为 `# keyboard`, 出现时给完整快照; 长按桌面图标的菜单正常出现在差异里. `[covered]` 没有找到能触发的页面 (设置搜索页的列表随键盘缩短) |
+| P1 | 连续快照和大列表 | 测出读树耗时, 缓存影响和常驻内存 | 见 "界面稳定的判定" 的耗时. 常驻 PSS 约 60 MB, 连续 20 次快照后 Java 堆没有增长 |
+| P1 | toast 和异步页面变化 | 能看到晚到的 toast 和变化, 不误报成功 | toast 通过. 搜索结果比 500 ms 晚出现时, `fill` 先返回完整快照, 下一次 `snapshot` 才看到结果, 和 "解决不了的情况" 一致 |
+
+业务 App (2026-12-14, 同一台测试机):
+
+- 业务 App A (原生页面加 WebView): 首页的列表, 统计卡片和各功能入口都能读出 (列表项合并成一行), 滚动到底后 ScrollView 变 `[scroll:up]`, tab 切换, 打开 WebView 页再返回都正常. 只做了查看类操作, 没点会改业务数据的按钮. 看不到的部分见 "动作: 点在哪里". 启动后闪屏 Activity 还占着焦点时, 快照只有窗口标题行, 等进了主页再 `snapshot` 就正常.
+- 所有节点都带 ref 之后: App A 的 WebView 页 (腾讯 X5 内核) 里的文字都有 ref, `tap` 页内的筛选 tab 切换了列表, 差异里列出新出现的项.
+- 一次 `key home` 后快照是 `# com.android.systemui`: 焦点在 `NotificationShade` 窗口上停了超过 500 ms, 之后才回到桌面. agent 看到这种结果应该再 `snapshot`.
+- 业务 App B: 页面文字和启动时的 toast (多行文字转义成 `\n`) 都能读到.
+
+其他已验证: 版本不同的 server 在跑时 `open` 先 `shutdown` 再启动新版; dex 没变时不重推; 启动失败 (另一个 UiAutomation 占着) 约 1.5 秒报 `server_start_failed` 并附日志.
+
+按审查意见修改后回归 (同一台测试机, 2026-12-14): `snapshot`, `tap @ref` (翻页), `key back`, 不带 ref 和带 ref 的 `scroll`, `fill` (中文, 清空), 非输入框 `fill` 报 `not_editable`, 旧 ref 报 `stale_ref`, `--idle 5s` 空闲退出, `close` 两次, 启动失败约 1 秒报 `server_start_failed` 都正常. 协议层: 没有 `cmd` 或 `cmd` 不是字符串报 `bad_request`, `long` 不是布尔值报 `bad_request` 且 `dispatched` 为 false. 命令行: `-s ""` 退出码 2; `ADB_SERVER_SOCKET=tcp:localhost:5037` 可用, `tcp:[::1]:5037` 解析正确 (本机 adb 没监听 IPv6, 报 `adb_unreachable`).
+没在真机上触发的新分支: 控件窗口掉到焦点窗口后面报 `covered` (展开通知栏时 HyperOS 上旧节点 `refresh()` 直接失败, 报的是 `stale_ref`; 设置里改设备名称是新页面不是对话框), `fill_unverified`, 写响应失败后不提交 ref 和 toast, 中途 `FAIL device offline`, socket 截止时间先到的超时. 这些按代码和单元测试确认.
 
 ## 设备前提
 
@@ -448,3 +500,5 @@ android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑
 | 日期 | 设备 | 系统 | uiautomator dump | input tap |
 |---|---|---|---|---|
 | 2026-12-14 | 小米 2312DRAABC | Android 15 (API 35), 澎湃 OS3.0.9, `persist.security.adbinput=1` | 通过, 单次 3 秒 | 通过 |
+
+adbx 本身在这台上跑通, 见 "首次真机验证".
