@@ -3,6 +3,7 @@ package adbx;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -10,9 +11,13 @@ import java.util.List;
  * ref is confirmed by exactly the rules that produced it.
  */
 final class Content {
+    private static final List<String> NO_PARTS = Collections.emptyList();
+
     final String cls;
     /** Own text, or the merged text of the subtree. Empty for passwords. */
     final String text;
+    /** The texts that were joined into {@link #text}, in order; empty when nothing was merged. */
+    final List<String> parts;
     final String desc;
     final String rid;
     final boolean interactive;
@@ -22,9 +27,11 @@ final class Content {
     /** A child could not be read while merging. */
     final boolean partial;
 
-    private Content(AccessibilityNodeInfo n, String text, boolean coversChildren, boolean partial) {
+    private Content(AccessibilityNodeInfo n, String text, List<String> parts, boolean coversChildren,
+            boolean partial) {
         this.cls = shortClass(n);
         this.text = text;
+        this.parts = parts;
         this.desc = Node.str(n.getContentDescription());
         this.rid = shortRid(n);
         this.interactive = isInteractive(n);
@@ -62,14 +69,17 @@ final class Content {
         String own = ownText(n);
         String desc = Node.str(n.getContentDescription());
         if (!mergeable(n, own, desc)) {
-            return new Content(n, own, false, false);
+            return new Content(n, own, NO_PARTS, false, false);
         }
         Merge merge = new Merge(limit);
         if (!merge.collect(n, 1)) {
-            return new Content(n, own, false, merge.partial);
+            return new Content(n, own, NO_PARTS, false, merge.partial);
         }
-        String text = String.join(" | ", merge.parts);
-        return new Content(n, text.isEmpty() ? own : text, true, merge.partial);
+        if (merge.parts.isEmpty()) {
+            return new Content(n, own, NO_PARTS, true, merge.partial);
+        }
+        List<String> parts = Collections.unmodifiableList(merge.parts);
+        return new Content(n, String.join(" | ", parts), parts, true, merge.partial);
     }
 
     /** Kept in the snapshot: interactive, or shows text or a description. */

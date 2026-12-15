@@ -22,7 +22,7 @@ only what changed, so one command is usually one round trip.
   change settings unless the user asked for exactly that.
 - Never tap the system accessibility button menu (a `com.android.systemui` window with entries
   like "点按相应功能即可开始使用" / "Tap a feature to start using it"): each entry turns an
-  accessibility service on or off.
+  accessibility service on or off. It only shows up in `snapshot --all`.
 
 ## Reading the output
 
@@ -41,6 +41,9 @@ only what changed, so one command is usually one round trip.
   window, no ref. `[long]`: long-pressable. `[scroll:up,down]`: directions it can still scroll;
   plain `[scroll]` means unknown.
 - A clickable row without its own text shows its children's text joined by ` | `.
+- Only the app is shown. System layers (status bar, navigation bar, notification banners,
+  system overlays) are left out but still mark what they cover as `[covered]`.
+  `adbx snapshot --all` shows them too, with refs; selectors never look there.
 - After an action:
   - `+ line` / `- line` / `~ line`: element added, removed, changed.
   - `no UI change`: nothing changed (the tap may have missed, or the action had no effect).
@@ -54,7 +57,8 @@ only what changed, so one command is usually one round trip.
 Commands that take TARGET accept:
 
 - `@kqm3`: a ref from the latest output. Refs stay valid while the element stays on screen.
-- `text=Login`: text or content description equals `Login`.
+- `text=Login`: text or content description equals `Login`, or one ` | ` part of a joined row
+  does (`text=Alice` finds `"Alice | See you at 8 | 14:20"`).
 - `text~=Log`: text or description contains `Log`.
 - `id=btn_login`: resource id (the part shown after `#`).
 
@@ -65,17 +69,18 @@ exactly one element: more than one gives `ambiguous`, none gives `not_found`. No
 
 | Command | Use |
 |---|---|
-| `adbx snapshot [--full]` | The whole screen. `--full` stops truncating text after 100 characters |
+| `adbx snapshot [--full] [--all]` | The whole screen. `--full` stops truncating text after 100 characters; `--all` adds system layers |
 | `adbx tap TARGET` / `adbx tap X Y` | Tap. `--long` holds 1 s, `--hold 800ms` holds for that long |
 | `adbx fill TARGET "text"` | Replace a field's text (any language, no keyboard needed). `""` clears it |
 | `adbx key back\|enter\|home` | Press a key |
 | `adbx scroll [TARGET] up\|down\|left\|right` | Swipe once inside TARGET (default: the screen). `down` shows what is below |
-| `adbx scroll [TARGET] DIR --until SEL` | Swipe until SEL is on screen (stops at the end, at 10 swipes, or when the page changes) |
-| `adbx scroll [TARGET] DIR --to-end` | Swipe until the content stops moving |
+| `adbx scroll [TARGET] DIR --until SEL` | Swipe until SEL is on screen (stops at the end, after `--max` swipes, default 10, or when the page changes) |
+| `adbx scroll [TARGET] DIR --to-end [--max 30]` | Swipe until the content stops moving; `--max` allows up to 50 swipes for long lists |
 | `adbx wait [--gone] [--timeout 10s] SEL` | Wait until SEL appears (or disappears), up to 20 s |
-| `adbx swipe X1 Y1 X2 Y2 [--duration 300ms] [--hold 0s]` | One finger between two points |
+| `adbx wait --gone [--timeout 10s] @ref` | Wait until that element leaves the screen (a `-` line in the diff); a text change alone does not count |
+| `adbx swipe X1 Y1 X2 Y2 [--duration 300ms] [--hold 0s]` | One finger between two points. Never flings, whatever the duration; to fling use `adb shell input swipe X1 Y1 X2 Y2 50` |
 | `adbx drag SRC DST [--hold 1s] [--duration 1s]` | Press SRC, hold, move onto DST, release: reordering, drag and drop, sliders |
-| `adbx pinch [TARGET] in\|out` | Two fingers: `out` zooms in, `in` zooms out |
+| `adbx pinch [TARGET] in\|out` | Two fingers: `out` zooms in, `in` zooms out. On something that does not zoom (a list) it can act as a tap |
 | `adbx keyboard` / `adbx keyboard hide` | Is a keyboard shown / hide it (never presses back when none is shown) |
 | `adbx screenshot [--refs] FILE.png` | Save the screen (.png or .jpg). `--refs` draws every ref on the image and prints the snapshot |
 
@@ -85,8 +90,14 @@ exactly one element: more than one gives `ambiguous`, none gives `not_found`. No
 2. Act with a ref or a selector. Read the printed changes instead of taking another snapshot.
 3. When content loads late (network, search results), `adbx wait text~=...` rather than
    snapshotting in a loop.
-4. To find something in a list, `adbx scroll down --until text~=...`.
-5. If an element you can see on screen is missing from the text (custom drawn views, games,
+4. To find something in a list, `adbx scroll down --until text~=...`. Check the exit code:
+   `not_found` or `scroll_limit` means it stopped before the end. Run it again or raise `--max`;
+   never assume you reached the end because you discarded the output.
+5. Pull to refresh: with the list at the top, `adbx scroll up` (or `adbx scroll @list up`) is the
+   pull. If the diff adds a refresh header (`+ @kqm16 TextView "Refreshing..."`), wait for that
+   line to go with `adbx wait --gone @kqm16`, whatever its text. No header line means the refresh
+   already ended or its spinner is not in the tree: wait for the new content instead.
+6. If an element you can see on screen is missing from the text (custom drawn views, games,
    some icons), `adbx screenshot --refs shot.png`, look at the image, then tap by ref or by
    coordinates.
 
@@ -99,8 +110,9 @@ line). What to do:
 |---|---|
 | `stale_ref`, `target_changed` | The screen changed since you read it: `adbx snapshot`, then use the new ref |
 | `ambiguous` | Use a more specific selector, or an @ref from a snapshot |
-| `not_found` | Not on screen: scroll, wait, or check the text |
-| `covered`, `not_visible` | Something is on top or it is off screen: snapshot and deal with the dialog or scroll |
+| `not_found` | Not on screen: scroll, wait, or check the text. After `scroll --until`: not found within `--max` swipes |
+| `scroll_limit` | `scroll --to-end` is not at the end yet: run it again or raise `--max` |
+| `covered`, `not_visible` | Something is on top or it is off screen: snapshot (`--all` if nothing in the app covers it) and deal with the dialog or scroll |
 | `disabled` | The control is disabled: fill the required fields first |
 | `page_changed` | `scroll --until` stopped because a new page or dialog appeared: snapshot |
 | `wait_timeout` | The condition did not happen in time: snapshot to see the state |
@@ -108,7 +120,7 @@ line). What to do:
 | `server_not_running`, `version_mismatch` | `adbx open` |
 | `busy` | Another adbx command is running on this device: retry |
 | `inject_denied` | The phone blocks input from adb. On Xiaomi enable "USB debugging (Security settings)" in Developer options; tell the user |
-| `timeout` | No answer within 30 s. For an action it may have run: snapshot before retrying |
+| `timeout` | No answer in time (30 s; longer for `scroll --max` above 10). For an action it may have run: snapshot before retrying |
 
 A message ending in `(the action may have run; run snapshot before retrying)` means exactly that.
 

@@ -214,7 +214,7 @@ func waitHello(ctx context.Context, d *device, idle int, pid string) (*response,
 func waitErr(ctx, wctx context.Context, err error) error {
 	switch {
 	case ctx.Err() != nil:
-		return timeoutError()
+		return timeoutError(ctx)
 	case wctx.Err() != nil:
 		return &startFailed{msg: fmt.Sprintf("no hello within %s", helloTimeout)}
 	case isCode(err, "server_not_running"):

@@ -10,7 +10,7 @@ import java.util.List;
  * Names nodes by what the snapshot prints instead of by ref: one term, matched against the kept
  * nodes of a tree. See docs/design.md "选择器".
  */
-final class Selector {
+final class Selector implements Lookup {
     private final String key;
     private final String value;
 
@@ -41,11 +41,15 @@ final class Selector {
         return new Selector(key, (String) value);
     }
 
-    /** Text is what the snapshot shows in quotes: the node's text, or its description. */
+    /**
+     * Text is what the snapshot shows in quotes: the node's text, or its description. Exact match
+     * also takes one merged part, so a field reads the same whether a page shows it as its own
+     * node or folded into a list item.
+     */
     boolean matches(Node n) {
         switch (key) {
             case "text":
-                return n.text.equals(value) || n.desc.equals(value);
+                return n.text.equals(value) || n.desc.equals(value) || n.parts.contains(value);
             case "text_contains":
                 return n.text.contains(value) || n.desc.contains(value);
             default:
@@ -53,8 +57,8 @@ final class Selector {
         }
     }
 
-    /** Matching nodes in screen order. */
-    List<Node> find(Tree tree) {
+    @Override
+    public List<Node> find(Tree tree) {
         List<Node> found = new ArrayList<>();
         for (Win w : tree.windows) {
             for (Node n : w.nodes) {

@@ -92,7 +92,7 @@ func call(ctx context.Context, d *device, req map[string]any) (*response, error)
 	raw, err := bufio.NewReader(conn).ReadBytes('\n')
 	if err != nil {
 		if timedOut(ctx, err) {
-			return nil, timeoutError()
+			return nil, timeoutError(ctx)
 		}
 		// The server was reached (adb answers FAIL when nothing listens), so it closed or died
 		// mid-request; an action may already have run.

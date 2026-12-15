@@ -128,7 +128,7 @@ func (d *device) dialOnce(ctx context.Context) (net.Conn, error) {
 	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(d.host, d.port))
 	if err != nil {
 		if timedOut(ctx, err) {
-			return nil, timeoutError()
+			return nil, timeoutError(ctx)
 		}
 		return nil, &cliError{code: "adb_unreachable", message: fmt.Sprintf("cannot connect to adb server at %s: %v", net.JoinHostPort(d.host, d.port), err)}
 	}
@@ -231,7 +231,7 @@ func (d *device) openAbstract(ctx context.Context, name string) (net.Conn, error
 // wrapConnErr turns adb FAIL replies and I/O errors into a cliError with the given code.
 func wrapConnErr(ctx context.Context, code string, err error) error {
 	if timedOut(ctx, err) {
-		return timeoutError()
+		return timeoutError(ctx)
 	}
 	var fail *adbFail
 	if errors.As(err, &fail) {
@@ -255,7 +255,7 @@ func isLocalHost(host string) bool {
 func startADBServer(ctx context.Context) error {
 	out, err := exec.CommandContext(ctx, "adb", "start-server").CombinedOutput()
 	if ctx.Err() != nil {
-		return timeoutError()
+		return timeoutError(ctx)
 	}
 	if err != nil {
 		return &cliError{code: "adb_unreachable", message: fmt.Sprintf("the adb server was not running and `adb start-server` failed: %v: %s", err, strings.TrimSpace(string(out)))}
@@ -272,7 +272,7 @@ func (d *device) adb(ctx context.Context, args ...string) (string, error) {
 	cmd.Stderr = &out
 	err := cmd.Run()
 	if ctx.Err() != nil {
-		return "", timeoutError()
+		return "", timeoutError(ctx)
 	}
 	if err != nil {
 		return "", &cliError{code: "adb_error", message: fmt.Sprintf("adb %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(out.String()))}

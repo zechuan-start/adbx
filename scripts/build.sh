@@ -55,8 +55,10 @@ javac --release 8 -encoding UTF-8 \
 test_classes="$root/build/test-classes"
 rm -rf "$test_classes"
 javac --release 8 -encoding UTF-8 -d "$test_classes" \
-    "$root/server/src/adbx/Settle.java" "$root/server/src/adbx/AdbxError.java" "$root/server/test/adbx/"*.java
+    "$root/server/src/adbx/Settle.java" "$root/server/src/adbx/Motion.java" "$root/server/src/adbx/AdbxError.java" \
+    "$root/server/test/adbx/"*.java
 java -cp "$test_classes" adbx.SettleTest
+java -cp "$test_classes" adbx.MotionTest
 
 find "$classes" -name '*.class' > "$root/build/classes.txt"
 "$d8" --release --min-api 34 --lib "$android_jar" --output "$root/build/dex" @"$root/build/classes.txt"

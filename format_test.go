@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestQuoteKeepsOneLine(t *testing.T) {
@@ -100,7 +101,8 @@ func TestParseArgs(t *testing.T) {
 		{"scroll", "sideways"}, {"scroll", "@a1", "up", "down"}, {"scroll", "down", "--until"},
 		{"scroll", "down", "--until", "@a1"}, {"fill", "@a1"}, {"fill", "登录", "x"},
 		{"wait"}, {"wait", "@a1"}, {"wait", "text=a", "text=b"}, {"wait", "--timeout", "21s", "text=a"},
-		{"wait", "--timeout", "0s", "text=a"}, {"wait", "--gone=1", "text=a"},
+		{"wait", "--timeout", "0s", "text=a"}, {"wait", "--gone=1", "text=a"}, {"wait", "--gone", "@"},
+		{"wait", "--gone", "@a1", "text=a"},
 		{"key", "menu"}, {"open", "--idle", "1.5s"}, {"open", "--idle", "2147483648s"},
 		{"snapshot", "--json"}, {"nope"},
 		{"tap", "--long", "--hold", "1s", "@a1"}, {"tap", "--hold", "0s", "@a1"}, {"tap", "--hold", "11s", "@a1"},
@@ -108,9 +110,12 @@ func TestParseArgs(t *testing.T) {
 		{"swipe", "1", "2", "3", "4", "--duration", "0s"}, {"drag", "@a1"}, {"drag", "@a1", "5"},
 		{"pinch"}, {"pinch", "@a1", "wide"}, {"pinch", "@a1", "in", "out"}, {"keyboard", "show"},
 		{"keyboard", "hide", "now"}, {"screenshot"}, {"screenshot", "a.gif"}, {"screenshot", "a.png", "b.png"},
+		{"scroll", "down", "--max", "5"}, {"scroll", "down", "--to-end", "--max", "0"},
+		{"scroll", "down", "--to-end", "--max", "51"}, {"scroll", "down", "--to-end", "--max", "1.5"},
+		{"snapshot", "--all=1"},
 	}
 	for _, args := range bad {
-		if _, err := parse(args[0], args[1:]); err == nil {
+		if _, _, err := parse(args[0], args[1:]); err == nil {
 			t.Errorf("parse(%q) accepted", args)
 		}
 	}
@@ -119,12 +124,13 @@ func TestParseArgs(t *testing.T) {
 		{"scroll", "down"}, {"scroll", "@a1", "up"}, {"scroll", "left"}, {"scroll", "id=list", "right"},
 		{"scroll", "down", "--until", "text~=张三"}, {"scroll", "--until=text=a=b", "@a1", "down"},
 		{"fill", "@a1", ""}, {"fill", "@a1", "--long"}, {"fill", "text=请输入手机号", "138"},
-		{"wait", "text=提交成功"}, {"wait", "--gone", "--timeout", "20s", "text~=加载"},
-		{"open", "--idle=0"}, {"snapshot", "--full"},
+		{"wait", "text=提交成功"}, {"wait", "--gone", "--timeout", "20s", "text~=加载"}, {"wait", "@a1", "--gone"},
+		{"open", "--idle=0"}, {"snapshot", "--full"}, {"snapshot", "--all", "--full"},
+		{"scroll", "up", "--to-end", "--max", "30"}, {"scroll", "@a1", "down", "--max=1", "--until", "text=a"},
 		{"keyboard"}, {"keyboard", "hide"}, {"screenshot", "a.PNG"}, {"screenshot", "--refs", "shots/a.jpeg"},
 	}
 	for _, args := range good {
-		if _, err := parse(args[0], args[1:]); err != nil {
+		if _, _, err := parse(args[0], args[1:]); err != nil {
 			t.Errorf("parse(%q): %v", args, err)
 		}
 	}
@@ -160,6 +166,7 @@ func TestWaitRequest(t *testing.T) {
 		{[]string{"text=a"}, `map[cmd:wait sel:map[text:a] timeout_ms:10000]`},
 		{[]string{"--timeout=1500ms", "--gone", "id=pb"}, `map[cmd:wait gone:true sel:map[id:pb] timeout_ms:1500]`},
 		{[]string{"text~=加载", "--timeout", "20s"}, `map[cmd:wait sel:map[text_contains:加载] timeout_ms:20000]`},
+		{[]string{"--gone", "@kqm5"}, `map[cmd:wait gone:true ref:kqm5 timeout_ms:10000]`},
 	}
 	for _, c := range cases {
 		req, err := waitRequest(c.args)
@@ -182,6 +189,7 @@ func TestGestureRequests(t *testing.T) {
 		{tapRequest, []string{"--long", "@a1"}, `map[cmd:tap hold_ms:1000 ref:a1]`},
 		{tapRequest, []string{"--hold=800ms", "10", "20"}, `map[cmd:tap hold_ms:800 x:10 y:20]`},
 		{scrollRequest, []string{"id=list", "down", "--to-end"}, `map[cmd:scroll dir:down sel:map[id:list] to_end:true]`},
+		{scrollRequest, []string{"up", "--to-end", "--max", "30"}, `map[cmd:scroll dir:up max_swipes:30 to_end:true]`},
 		{swipeRequest, []string{"100", "2000", "100", "500"},
 			`map[cmd:swipe duration_ms:300 from:map[x:100 y:2000] hold_ms:0 to:map[x:100 y:500]]`},
 		{swipeRequest, []string{"--hold", "1s", "1", "2", "3", "4", "--duration=2s"},
@@ -201,6 +209,39 @@ func TestGestureRequests(t *testing.T) {
 		if got := fmt.Sprint(req); got != c.want {
 			t.Errorf("%q = %s, want %s", c.args, got, c.want)
 		}
+	}
+}
+
+func TestScrollLimit(t *testing.T) {
+	cases := []struct {
+		args []string
+		want time.Duration
+	}{
+		{[]string{"down"}, commandTimeout},
+		{[]string{"down", "--to-end", "--max", "3"}, commandTimeout},
+		{[]string{"down", "--to-end", "--max", "10"}, commandTimeout},
+		{[]string{"down", "--until", "text=a", "--max", "11"}, commandTimeout + 2*time.Second},
+		{[]string{"down", "--to-end", "--max", "50"}, commandTimeout + 80*time.Second},
+	}
+	for _, c := range cases {
+		_, limit, err := parse("scroll", c.args)
+		if err != nil {
+			t.Fatalf("%q: %v", c.args, err)
+		}
+		if limit != c.want {
+			t.Errorf("%q: limit %s, want %s", c.args, limit, c.want)
+		}
+	}
+	if _, limit, _ := parse("snapshot", nil); limit != commandTimeout {
+		t.Errorf("snapshot limit %s, want %s", limit, commandTimeout)
+	}
+}
+
+func TestTimeoutMessageNamesLimit(t *testing.T) {
+	ctx, cancel := withLimit(42 * time.Second)
+	defer cancel()
+	if got := timeoutError(ctx).message; got != "no response within 42s" {
+		t.Errorf("message %q", got)
 	}
 }
 

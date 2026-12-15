@@ -74,14 +74,14 @@ toast "验证码已发送" (com.example.app, 0.4s ago)
 | 命令 | 作用 |
 |---|---|
 | `adbx open [--idle 10m]` | 按需推送 dex, 启动 server; 已是同版本则复用并更新空闲时间, 旧版本先停掉再换新的 |
-| `adbx snapshot [--full]` | 文字快照, 每个控件带 `@ref` (被挡住的除外); 长文字只显示 100 字, `--full` 不截断 |
+| `adbx snapshot [--full] [--all]` | 文字快照, 每个控件带 `@ref` (被挡住的除外); 长文字只显示 100 字, `--full` 不截断; `--all` 连系统层一起输出 (见 "快照") |
 | `adbx tap [--long \| --hold 时长] 目标` / `adbx tap X Y` | 点控件或坐标. `--long` 按住 1 秒, `--hold` 按住给定时长 (最长 10 s) |
-| `adbx scroll [目标] up\|down\|left\|right [--until 选择器 \| --to-end]` | 在控件 (不给时整个页面) 里滑一次. `--until` 一直滑到选择器出现, `--to-end` 一直滑到内容不再移动 |
+| `adbx scroll [目标] up\|down\|left\|right [--until 选择器 \| --to-end] [--max 10]` | 在控件 (不给时整个页面) 里滑一次. `--until` 一直滑到选择器出现, `--to-end` 一直滑到内容不再移动, 最多滑 `--max` 次 (1 到 50) |
 | `adbx swipe X1 Y1 X2 Y2 [--duration 300ms] [--hold 0s]` | 一根手指从一个坐标滑到另一个坐标 |
 | `adbx drag 起点 终点 [--hold 1s] [--duration 1s]` | 按住起点控件, 拖到终点控件上松手 |
 | `adbx pinch [目标] in\|out` | 双指缩放, `out` 两指分开 (放大), `in` 合拢 (缩小) |
 | `adbx fill 目标 文本` | 替换输入框的全部文字, 支持中文, 不用键盘; `fill 目标 ""` 清空 |
-| `adbx wait [--gone] [--timeout 10s] 选择器` | 等选择器出现 (`--gone`: 消失), 最长 20 s |
+| `adbx wait [--gone] [--timeout 10s] 选择器` / `adbx wait --gone [--timeout 10s] @ref` | 等选择器出现 (`--gone`: 消失), 或等 @ref 对应的控件消失, 最长 20 s |
 | `adbx key back\|enter\|home` | 按键 |
 | `adbx keyboard [hide]` | 输出键盘是否弹出; `hide` 收起键盘 |
 | `adbx screenshot [--refs] 文件` | 截图存成 `.png` 或 `.jpg`; `--refs` 在图上标出 ref 并输出快照 |
@@ -92,17 +92,17 @@ toast "验证码已发送" (com.example.app, 0.4s ago)
 - 目标: 上一次输出里的 `@ref`, 或一个选择器 (见 "选择器").
 - 时长用 `300ms`, `2s`, `10m` 这种写法.
 - 选设备照 adb 的习惯: 全局 `-s SERIAL`, 没给时读 `ANDROID_SERIAL`, 都没有就用唯一一台已连接的设备. adb server 地址也和 adb 一样读 `ADB_SERVER_SOCKET`, `ANDROID_ADB_SERVER_ADDRESS`, `ANDROID_ADB_SERVER_PORT`.
-- 每条命令最长 30 s, 超时报 `timeout`.
+- 每条命令最长 30 s, 超时报 `timeout`. 例外是 `scroll --max` 超过 10 次: 每多 1 次多给 2 s (`--max 50` 最长 110 s).
 
 ### 选择器
 
 不知道 ref 时 (刚用 `am start` 打开页面, 控件还在屏幕外, 等一段文字出现) 用选择器:
 
-- `text=文字`: 文字或描述 (快照里引号中的内容) 完全相等.
+- `text=文字`: 文字或描述 (快照里引号中的内容) 完全相等. 合并成一行的控件 (见 "快照"), 合并前的每一段也算: `"张三 | 晚上一起吃饭吗 | 14:20"` 用 `text=张三` 也能找到. 所以一个字段在列表里被合进卡片, 在详情页单独一行, 都能用 `text=` 找到; 列表里好几张卡片都有这一段时, 动作报 `ambiguous`.
 - `text~=文字`: 文字或描述包含它.
 - `id=名字`: 资源 id 短名相等, 即快照里 `#` 后面的部分 (`com.example:id/iv_close` 写 `id=iv_close`). 有文字的控件快照里不显示 id, 但同样能匹配. 密码框只能用它.
 
-照原样比, 不做大小写, 空白, 全角半角的处理. 只在快照会显示的控件里找, 快照里看不到的, 选择器也找不到. 含空格或 `|` 时整个加引号: `adbx tap "text~=蓝牙 |"`.
+照原样比, 不做大小写, 空白, 全角半角的处理. 只在快照 (不带 `--all`) 会显示的控件里找, 快照里看不到的, 选择器也找不到. 含空格或 `|` 时整个加引号: `adbx tap "text~=蓝牙 |"`.
 
 - 用在动作的目标上时, 当场读一次屏幕, 不用先 `snapshot`. 必须正好匹配 1 个: 0 个报 `not_found`, 多个报 `ambiguous`, 都不执行. 页面还在加载时先 `wait`.
 - 用在 `wait` 和 `scroll --until` 上时, 匹配几个都算成功, 每个匹配的控件输出一行 `match`.
@@ -112,13 +112,15 @@ toast "验证码已发送" (com.example.app, 0.4s ago)
 - 每个动作 (包括 `snapshot`) 结束后都等界面稳定: 精简后的控件树连续 500 ms 不变, 最长等 5 s. 一直在变 (动画, 倒计时, 视频) 时返回当时的结果, 带一行 `unstable`.
 - 要等网络的页面: App 500 ms 内没反应时会先返回 `no UI change`. 用 `wait` 等预期的文字出现, 不要重复提交.
 - `tap @ref` 点控件可见部分的中心 (被键盘, 弹窗挡住的部分不算). 列表滚动, 页面切换之后旧 ref 会报 `stale_ref` 或 `target_changed`, 不会点到别的控件上.
-- `scroll`: `up` 是看上面的内容 (手指往下拖), `down` 相反, `left` / `right` 同理. 每次纵向滑约半个可见区域, 横向约 2/3, 不带惯性, 前后两屏有重叠. 列表在顶部时再 `scroll up` 可能触发下拉刷新, adbx 不判断刷新有没有完成.
-- `scroll --until` / `--to-end`: 先看一眼, 已经找到就不滑; 每滑一次等稳定再看. 滑了 10 次或 20 s, 或者屏幕不再变化时停下; 滑动后进了别的页面报 `page_changed` 并停下. 停在哪里就从哪里接着滑.
+- `scroll`: `up` 是看上面的内容 (手指往下拖), `down` 相反, `left` / `right` 同理. 每次纵向滑约半个可见区域, 横向约 2/3, 不带惯性, 前后两屏有重叠. 手指按屏幕刷新率每帧移动一次, 起止放慢, 画面连续不跳.
+- 下拉刷新: 列表已在顶部时 `scroll up` (或 `scroll 列表 up`) 就是一次下拉, 按可见区域的比例算, 不用按分辨率算坐标. 返回时还在刷新的话, 差异里有新出现的刷新头 (`+ @kqm16 TextView "正在刷新…"`), 用 `wait --gone @kqm16` 等这一行消失, 不用管刷新头的文字是什么. 差异里没有刷新头时: 刷新已经在等稳定期间结束, 或者刷新圈不在控件树里 (比如 SwipeRefreshLayout), 这时等预期的新内容出现. adbx 看不到网络, 不判断刷新是否触发或完成.
+- `scroll --until` / `--to-end`: 先看一眼, 已经找到就不滑; 每滑一次等稳定再看. 滑满 `--max` 次 (默认 10) 或时间用完 (20 s, `--max` 超过 10 时每多 1 次多 2 s), 或者屏幕不再变化时停下; 滑动后进了别的页面报 `page_changed` 并停下. 停在哪里就从哪里接着滑. 没找到或没到头时退出码是 1 (`not_found`, `scroll_limit`), 不要只看输出有没有内容.
 - `fill` 不靠键盘和输入法, 输入框被键盘挡住或滚出屏幕也能填. 输入框限长, 过滤或自动格式化后和请求不一致时输出 `text differs: "实际内容"`, 不自动重填.
 - `wait` 每 200 ms 看一次, 条件成立后再等稳定确认. 默认 10 s, 最长 20 s, 到时间报 `wait_timeout` 并说明最后一次的情况.
+- `wait --gone @ref` 等的是这个控件本身, 和差异里的 `-` 行是同一个标准: 控件不在屏幕上了 (被移除或收起) 才算消失, 只是文字变了 (`正在刷新…` 变成 `刷新完成`) 不算; 要等文字变掉, 用 `wait --gone "text~=正在刷新"` 这样的选择器. ref 必须在上一次输出里, 否则报 `stale_ref`; 只能和 `--gone` 一起用.
 - `drag` 两头都是目标, 默认先按住 1 秒 (列表拖动排序, 桌面图标都要先长按), 再用 1 秒移过去. `--hold 0s` 就是两个控件之间的普通滑动 (比如滑块).
-- `swipe` 两个坐标都要在屏幕内. 不带惯性, 想要惯性把 `--duration` 设短.
-- `pinch` 在目标 (不给时整个页面) 的中心水平放两根手指, 500 ms.
+- `swipe` 两个坐标都要在屏幕内. 和 `scroll` 一样移动, 终点停 100 ms 再抬起, 任何 `--duration` 都不带惯性 (抬起时速度为 0). 要惯性 (快速甩动列表) 用 `adb shell input swipe X1 Y1 X2 Y2 50`.
+- `pinch` 在目标 (不给时整个页面) 的中心水平放两根手指, 500 ms. 目标不处理缩放时 (比如列表), 两根手指只是横着移动, 抬起时可能被当成一次点击: 在列表上 `pinch` 打开过列表项.
 - `keyboard hide` 只在键盘弹出时按一次返回键, 键盘已经收起时什么都不按. `key back` 在没有键盘时会退回上一页.
 - `screenshot` 用来看控件树里看不到的东西 (自己画的控件, 游戏, 没有描述的图标), 看图后用 `tap X Y`. `--refs` 的图和输出的快照是同一套 ref. 设了 `FLAG_SECURE` 的页面 (支付, 部分银行 App) 截出来是黑的.
 - 有人同时手动操作手机时: 带 ref 或选择器的动作执行前会确认控件还在, 内容没变; `tap X Y`, `swipe`, 不带目标的 `scroll` 和 `key` 没有这层保护. 差异里会混进手动造成的变化.
@@ -163,7 +165,8 @@ doctor 不点击, 不按键, 但会短暂占用 UiAutomation, 不要和 `uiautom
 # keyboard
 ```
 
-- `# "窗口标题" (包名)` 开始一个窗口. 只输出有焦点的窗口和盖在它上面的弹窗, 菜单, 悬浮窗; 被弹窗压住的页面, 状态栏和导航栏不输出. 键盘只输出一行 `# keyboard`.
+- `# "窗口标题" (包名)` 开始一个窗口. 只输出有焦点的窗口和盖在它上面的 App 窗口 (弹窗, 菜单, 悬浮窗); 被弹窗压住的页面不输出. 键盘只输出一行 `# keyboard`.
+- 系统层默认不输出: 不在焦点上的系统窗口, 比如状态栏, 导航栏, 通知横幅, 无障碍悬浮按钮的菜单, 其他无障碍服务的悬浮层. 它们挡住的控件照样标 `[covered]`, 点击也会避开. 要看或要点它们时用 `snapshot --all`, 再用输出里的 @ref; 选择器不在系统层里找. `--all` 之后的下一个动作给完整快照.
 - 每行: 缩进 (层级), ref, 短类名, 文字, 状态标记. 文字和描述不同时加 `desc="..."`; 都没有时显示资源 id (`#iv_close`).
 - 只输出可交互或有文字的控件. 可点击的行自己没文字时, 把里面的文字用 ` | ` 拼起来, 列表项一行就够.
 - ref 在控件一直留在屏幕上时保持不变; server 重启后旧 ref 全部失效.
@@ -218,9 +221,9 @@ error target_changed: @kqm7 content changed since it was read; run snapshot agai
 | `server_start_failed` | `open` 启动后 server 没就绪, message 附失败阶段和手机日志 |
 | `version_mismatch` | 手机上的 server 和这个 adbx 不是同一版本, 没执行; 重新 `open` |
 | `busy` | 手机正在处理别的请求, 这条没执行 |
-| `timeout` | 命令超过 30 s, 动作是否执行未知 |
+| `timeout` | 命令超过 30 s (`scroll --max` 超过 10 时更长), 动作是否执行未知 |
 | `doctor_failed` | `doctor` 有检查项失败, 原因在 stdout 的 `fail` 行 |
-| `bad_request` | 坐标在屏幕外, 或 adbx 发给 server 的请求不合法 |
+| `bad_request` | 坐标在屏幕外, `wait --gone` 的 @ref 在系统层 (`wait` 不读系统层), 或 adbx 发给 server 的请求不合法 |
 | `unknown_cmd` | server 不认识这个命令 |
 | `stale_ref` | ref 已经不在屏幕上, 或来自上一次启动的 server |
 | `target_changed` | ref 对应的控件内容和快照时不一样了 (列表滚动后控件被复用) |
@@ -234,7 +237,7 @@ error target_changed: @kqm7 content changed since it was read; run snapshot agai
 | `ambiguous` | 动作的选择器匹配到不止一个控件, 换更具体的写法或用 @ref |
 | `wait_timeout` | `wait` 到时间条件还没成立 |
 | `page_changed` | `scroll --until` / `--to-end` 滑动后进了别的页面, 已停下 |
-| `scroll_limit` | `scroll --to-end` 滑了 10 次或 20 s 内容还在动, 再执行一次接着滑 |
+| `scroll_limit` | `scroll --to-end` 滑满 `--max` 次 (默认 10) 或时间用完, 内容还在动; 再执行一次接着滑, 或加大 `--max` |
 | `keyboard_shown` | `keyboard hide` 之后键盘还在 |
 | `screenshot_failed` | 系统截图失败或编码失败 |
 | `set_text_failed` | 系统设置文字失败 (文字可能已经设上) |
@@ -249,7 +252,7 @@ error target_changed: @kqm7 content changed since it was read; run snapshot agai
 - 企业管控机可能连 shell 注入也禁止, 用之前先测上面两项.
 - 别人的设备先跑 `adbx doctor`, 它覆盖 Android 版本, 小米的注入开关和 UiAutomation. 其他厂商的注入拦截它查不出来, 要看第一次 `tap` 是不是 `inject_denied`.
 - adbx 开着时手机上其他无障碍服务 (TalkBack, 第三方无障碍应用) 照常工作, 已在开着第三方无障碍服务的手机上验证; `uiautomator dump` 运行期间会暂停它们. 断开时系统会恢复连接时记下的旋转设置, 连接期间手动改的旋转设置可能被改回去.
-- 开了无障碍悬浮按钮时, 它的菜单会出现在快照里 (`com.android.systemui` 窗口, "点按相应功能即可开始使用"). 点菜单里的条目会直接开关对应的无障碍服务, 不要点.
+- 开了无障碍悬浮按钮时, 系统会一直挂着它的菜单 (`com.android.systemui` 窗口, "点按相应功能即可开始使用"). 默认快照不输出它, 选择器也找不到它, `snapshot --all` 才能看到. 点菜单里的条目会直接开关对应的无障碍服务, 不要点.
 
 已验证:
 

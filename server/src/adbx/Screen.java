@@ -32,11 +32,27 @@ final class Screen {
         return new Rect(0, 0, p.x, p.y);
     }
 
+    /**
+     * Milliseconds per frame at the display's highest refresh rate. HyperOS idles at 60 Hz and
+     * switches to 120 Hz once touched, so the rate read before a press is too low; at the highest
+     * rate no frame goes without a new position, and an app batches extra events into one frame.
+     */
+    double frameMs() throws AdbxError {
+        float best = 0;
+        for (Display.Mode mode : display.getSupportedModes()) {
+            best = Math.max(best, mode.getRefreshRate());
+        }
+        if (!(best > 0)) {
+            throw new AdbxError("internal", "the display reports no refresh rate");
+        }
+        return 1000.0 / best;
+    }
+
     /** All windows, top-most first. */
-    List<Win> windows(Rect screen) {
+    List<Win> windows() {
         List<Win> wins = new ArrayList<>();
         for (AccessibilityWindowInfo info : automation.getWindows()) {
-            wins.add(new Win(info, screen));
+            wins.add(new Win(info));
         }
         // getWindows() is documented as top-first; sort anyway so the order never depends on it.
         Collections.sort(wins, (a, b) -> Integer.compare(b.info.getLayer(), a.info.getLayer()));
@@ -65,20 +81,21 @@ final class Screen {
     }
 
     /**
-     * One read of the focused window and the windows above it. Throws no_focused_window or
-     * root_unavailable; the caller decides whether to retry.
+     * One read of the focused window and the windows above it, without system layers unless
+     * {@code systemLayers}. Throws no_focused_window or root_unavailable; the caller decides
+     * whether to retry.
      */
-    Tree read() throws AdbxError {
+    Tree read(boolean systemLayers) throws AdbxError {
         Rect screen = size();
         long start = SystemClock.uptimeMillis();
-        List<Win> all = windows(screen);
+        List<Win> all = windows();
         long windowsMs = SystemClock.uptimeMillis() - start;
         int focusedIndex = focusedIndex(all);
         Win focused = all.get(focusedIndex);
         List<Win> printed = new ArrayList<>();
         for (int i = focusedIndex; i >= 0; i--) {
             Win w = all.get(i);
-            if (w == focused || !w.bar) {
+            if (systemLayers || !w.systemLayer) {
                 printed.add(w);
             }
         }

@@ -21,14 +21,18 @@ final class Win {
     final Rect bounds = new Rect();
     /** Touchable area in screen coordinates. */
     final Region region = new Region();
-    /** Status bar or navigation bar: not printed, but still blocks touches. */
-    final boolean bar;
+    /**
+     * A system layer: not focused, and not an app or keyboard window (status and navigation bars,
+     * notification banners, the accessibility button menu, overlays of accessibility services).
+     * Printed only on request, but it always blocks touches.
+     */
+    final boolean systemLayer;
 
     String pkg = "";
     boolean partial;
     final List<Node> nodes = new ArrayList<>();
 
-    Win(AccessibilityWindowInfo info, Rect screen) {
+    Win(AccessibilityWindowInfo info) {
         this.info = info;
         this.id = info.getId();
         this.type = info.getType();
@@ -36,17 +40,8 @@ final class Win {
         this.focused = info.isFocused();
         info.getBoundsInScreen(bounds);
         info.getRegionInScreen(region);
-        this.bar = isBar(type, focused, bounds, screen);
-    }
-
-    /** A non-focused system window that is a thin strip along the top or bottom edge. */
-    private static boolean isBar(int type, boolean focused, Rect bounds, Rect screen) {
-        if (type != AccessibilityWindowInfo.TYPE_SYSTEM || focused) {
-            return false;
-        }
-        boolean thin = bounds.height() <= screen.height() / 10;
-        boolean atEdge = bounds.top <= screen.top || bounds.bottom >= screen.bottom;
-        return thin && atEdge;
+        this.systemLayer = !focused && type != AccessibilityWindowInfo.TYPE_APPLICATION
+                && type != AccessibilityWindowInfo.TYPE_INPUT_METHOD;
     }
 
     String typeName() {

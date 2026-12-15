@@ -14,12 +14,19 @@ final class Input {
     static final long TAP_MS = 50;
     /** A scroll swipe; scroll's distances were tuned with it (see Commands.swipe). */
     static final long SCROLL_MS = 300;
-    /** One move event per step: 300 ms moves in 10 steps. */
-    private static final long STEP_MS = 30;
-    /** Rest at the end point so the release carries no fling velocity, and a drag can drop. */
+    /**
+     * Rest at the end point before the release. Past 40 ms without movement VelocityTracker counts
+     * the finger as stopped, so the release never flings; a drag also needs the pause to drop.
+     */
     private static final long SWIPE_REST_MS = 100;
 
+    /** Pointer positions, x and y per pointer, at a point {@code p} (0 to 1) along a move. */
+    private interface Path {
+        int[] at(double p);
+    }
+
     private final UiAutomation automation;
+    private final Screen screen;
     /**
      * True once an inject call for this action returned, whatever it returned: false also covers
      * a timed-out wait, after which the event may still reach the app. False means nothing was
@@ -30,16 +37,17 @@ final class Input {
     long injectMs;
     int events;
 
-    Input(UiAutomation automation) {
+    Input(UiAutomation automation, Screen screen) {
         this.automation = automation;
+        this.screen = screen;
     }
 
     void tap(int x, int y, long holdMs) throws AdbxError {
         long down = SystemClock.uptimeMillis();
         try {
-            send(touch(down, down, MotionEvent.ACTION_DOWN, x, y));
+            send(touch(down, down, MotionEvent.ACTION_DOWN, x, y), true);
             SystemClock.sleep(holdMs);
-            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y));
+            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y), true);
         } catch (AdbxError | RuntimeException e) {
             cancel(down, x, y);
             throw e;
@@ -52,23 +60,16 @@ final class Input {
      */
     void swipe(int fromX, int fromY, int toX, int toY, long holdMs, long durationMs) throws AdbxError {
         long down = SystemClock.uptimeMillis();
-        int x = fromX;
-        int y = fromY;
+        int[] at = {fromX, fromY};
         try {
-            send(touch(down, down, MotionEvent.ACTION_DOWN, fromX, fromY));
+            send(touch(down, down, MotionEvent.ACTION_DOWN, at), true);
             SystemClock.sleep(holdMs);
-            int steps = steps(durationMs);
-            for (int i = 1; i <= steps; i++) {
-                SystemClock.sleep(durationMs / steps);
-                x = fromX + (toX - fromX) * i / steps;
-                y = fromY + (toY - fromY) * i / steps;
-                send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x, y));
-            }
+            at = move(down, durationMs, p -> new int[] {lerp(fromX, toX, p), lerp(fromY, toY, p)});
             SystemClock.sleep(SWIPE_REST_MS);
-            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x, y));
-            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y));
+            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, at), true);
+            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, at), true);
         } catch (AdbxError | RuntimeException e) {
-            cancel(down, x, y);
+            cancel(down, at);
             throw e;
         }
     }
@@ -79,30 +80,47 @@ final class Input {
      */
     void pinch(int cx, int cy, int fromR, int toR, long durationMs) throws AdbxError {
         long down = SystemClock.uptimeMillis();
-        int r = fromR;
-        int[] both = {cx - r, cy, cx + r, cy};
+        int[] both = {cx - fromR, cy, cx + fromR, cy};
         try {
-            send(touch(down, down, MotionEvent.ACTION_DOWN, cx - r, cy));
-            send(touch(down, SystemClock.uptimeMillis(), pointerAction(MotionEvent.ACTION_POINTER_DOWN), both));
-            int steps = steps(durationMs);
-            for (int i = 1; i <= steps; i++) {
-                SystemClock.sleep(durationMs / steps);
-                r = fromR + (toR - fromR) * i / steps;
-                both = new int[] {cx - r, cy, cx + r, cy};
-                send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, both));
-            }
+            send(touch(down, down, MotionEvent.ACTION_DOWN, both[0], both[1]), true);
+            send(touch(down, SystemClock.uptimeMillis(), pointerAction(MotionEvent.ACTION_POINTER_DOWN), both), true);
+            both = move(down, durationMs, p -> {
+                int r = lerp(fromR, toR, p);
+                return new int[] {cx - r, cy, cx + r, cy};
+            });
             SystemClock.sleep(SWIPE_REST_MS);
-            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, both));
-            send(touch(down, SystemClock.uptimeMillis(), pointerAction(MotionEvent.ACTION_POINTER_UP), both));
-            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, cx - r, cy));
+            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, both), true);
+            send(touch(down, SystemClock.uptimeMillis(), pointerAction(MotionEvent.ACTION_POINTER_UP), both), true);
+            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, both[0], both[1]), true);
         } catch (AdbxError | RuntimeException e) {
             cancel(down, both);
             throw e;
         }
     }
 
-    private static int steps(long durationMs) {
-        return (int) Math.max(1, durationMs / STEP_MS);
+    /**
+     * Moves the pointers along {@code path} over {@code durationMs}, one event per display frame
+     * (see {@link Motion}), and returns where they ended. Moves are injected without waiting for
+     * the app: a synchronous inject returns only once the app has consumed the event, at its next
+     * frame, which spaced the events several frames apart. Injected events are dispatched in order
+     * and the release after them is synchronous, so the moves are handled before a gesture returns.
+     */
+    private int[] move(long down, long durationMs, Path path) throws AdbxError {
+        Motion motion = new Motion(SystemClock.uptimeMillis(), durationMs, screen.frameMs());
+        int[] at;
+        long sent;
+        do {
+            long now = SystemClock.uptimeMillis();
+            SystemClock.sleep(motion.next(now) - now);
+            sent = SystemClock.uptimeMillis();
+            at = path.at(motion.progress(sent));
+            send(touch(down, sent, MotionEvent.ACTION_MOVE, at), false);
+        } while (!motion.done(sent));
+        return at;
+    }
+
+    private static int lerp(int from, int to, double p) {
+        return (int) Math.round(from + (to - from) * p);
     }
 
     /** The second pointer (index 1) going down or up. */
@@ -113,13 +131,13 @@ final class Input {
     void key(int keyCode) throws AdbxError {
         long down = SystemClock.uptimeMillis();
         try {
-            send(key(down, down, KeyEvent.ACTION_DOWN, keyCode));
-            send(key(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode));
+            send(key(down, down, KeyEvent.ACTION_DOWN, keyCode), true);
+            send(key(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode), true);
         } catch (AdbxError | RuntimeException e) {
             if (dispatched) {
                 // The key may be held down for the system: release it once more, then report.
                 try {
-                    send(key(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode));
+                    send(key(down, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode), true);
                 } catch (AdbxError | RuntimeException retry) {
                     Log.w(Main.TAG, "key up retry failed: " + retry);
                 }
@@ -128,12 +146,16 @@ final class Input {
         }
     }
 
-    /** Injects and then recycles {@code event}: the caller owns injected events. */
-    private void send(InputEvent event) throws AdbxError {
+    /**
+     * Injects and then recycles {@code event}: the caller owns injected events. With {@code sync}
+     * the call returns once the event is handled; without, once it is queued, in order with the
+     * other injected events.
+     */
+    private void send(InputEvent event, boolean sync) throws AdbxError {
         boolean ok;
         long start = SystemClock.uptimeMillis();
         try {
-            ok = automation.injectInputEvent(event, true);
+            ok = automation.injectInputEvent(event, sync);
         } catch (SecurityException e) {
             // Rejected by the permission check, before anything was injected.
             throw new AdbxError("inject_denied", "input injection denied: " + e.getMessage()

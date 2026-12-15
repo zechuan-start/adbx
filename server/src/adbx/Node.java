@@ -23,6 +23,8 @@ final class Node {
     final String cls;
     /** Own text, or the merged text of its descendants. Empty for passwords. */
     final String text;
+    /** The descendants' texts joined into {@link #text}; empty when nothing was merged. */
+    final List<String> parts;
     final String desc;
     final String rid;
     final boolean password;
@@ -39,6 +41,7 @@ final class Node {
         this.depth = depth;
         this.cls = c.cls;
         this.text = c.text;
+        this.parts = c.parts;
         this.desc = c.desc;
         this.rid = c.rid;
         this.password = c.password;

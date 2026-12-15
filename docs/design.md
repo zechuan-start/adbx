@@ -67,7 +67,7 @@
 - 错误分开报告: adb server 连不上 (`adb_unreachable`), 没有设备, 多台设备, 设备离线或未授权 (`device_error`), 手机端 server 没在运行 (`server_not_running`). 除了上面的本机 adb server, 都不自动启动, 不自己猜.
 - 手机上没人监听 `adbx` 时, adb 对 `localabstract:adbx` 回 `FAIL closed` (已真机验证), 只有这一种算 `server_not_running`. 这一步的其他 `FAIL`: 信息里有 `device` 的 (比如中途 `device offline`) 报 `device_error`, 其余报 `adb_error`, 都带原始信息. 所以 `close` 只在确认没有 server 时才说 `server not running`.
 - 连上之后没收到响应就断开, 说明 server 中途关闭或崩溃, 报 `internal`, 动作可能已经执行.
-- 超时: 连接的截止时间取自命令的 30 秒 context. socket 截止时间先到时 (context 的计时还没标记) 也算 `timeout`, 不报成别的错.
+- 超时: 连接的截止时间取自命令的 context (30 秒; `scroll --max` 超过 10 次时更长, 见 "滚动到目标"). `timeout` 的 message 写的是这条命令实际的时限. socket 截止时间先到时 (context 的计时还没标记) 也算 `timeout`, 不报成别的错.
 - 推送 dex 和执行 `adb shell` 仍然调 `adb` 命令, 只有数据流走直连.
 
 ### 连接鉴权
@@ -114,11 +114,16 @@
 
 用 `getWindows()` 读窗口 (需要 "创建 UiAutomation" 第 5 步的配置), 再按下面的规则选:
 
-1. 以有输入焦点的窗口 (`isFocused`) 为准, 只输出它和层级比它高的窗口 (弹窗, 菜单, 悬浮窗). 比它低的 (被弹窗压住的页面) 不输出, 否则 agent 会去点被挡住的控件, 实际点到弹窗外面把弹窗关掉.
+1. 以有输入焦点的窗口 (`isFocused`) 为准, 只输出它和层级比它高的窗口 (弹窗, 菜单, 悬浮窗, 键盘; 系统层见第 5 条). 比它低的 (被弹窗压住的页面) 不输出, 否则 agent 会去点被挡住的控件, 实际点到弹窗外面把弹窗关掉.
 2. 找不到焦点窗口 (一般是正在切换页面) 时返回 `no_focused_window`, 不去猜.
 3. 焦点窗口的根节点读不到 (`getRoot()` 返回 null) 时, 在等待预算内重读, 一直读不到返回 `root_unavailable`. 层级更高的窗口读不完整 (根节点或部分子节点为 null) 时, 窗口标 `[partial]`. 读取失败不当成节点全部消失, 不完整的树不当差异基准.
 4. 键盘窗口不展开按键, 只输出一行 `# keyboard`. 输入走 `fill`, 收起键盘用 `key back`.
-5. 状态栏和导航栏不输出: 不是焦点窗口的系统窗口 (`TYPE_SYSTEM`), 并且是贴着屏幕上边或下边, 高度不超过屏幕 1/10 的窄条. 用位置判断, 不靠窗口名字 (各家 ROM 名字不同). 不过滤的话状态栏时间每分钟都变, 每次差异里都有它. 不输出, 但它们的区域仍参与遮挡判断. 小米上已确认: 状态栏 (0 到 111 px, systemui) 和手势导航条 (2332 到 2400 px, miui.home) 都是 `TYPE_SYSTEM`, 都被这条规则过滤.
+5. 系统层默认不输出: 不是焦点窗口, 类型也不是 App (`TYPE_APPLICATION`) 或键盘 (`TYPE_INPUT_METHOD`) 的窗口. 包括状态栏, 导航栏, 通知横幅, 音量条, 无障碍悬浮按钮的菜单 (都是 `TYPE_SYSTEM`), 其他无障碍服务的浮层 (`TYPE_ACCESSIBILITY_OVERLAY`), 放大浮层, 分屏分隔条. 按类型判断, 不靠窗口名字 (各家 ROM 名字不同).
+   - 为什么: agent 要操作的是前台 App. 系统层每次都输出时, 状态栏时间每分钟都变, 每次差异里都有它; 开了无障碍悬浮按钮的手机上, 每条快照, 动作和 `wait` 的输出里都有那个菜单 (真机反馈). 菜单里的条目点一下就开关对应的无障碍服务, 选择器不该能匹配到它.
+   - 不输出也不读它们的节点 (读树更快, 浮层的动画不影响稳定判断), 但它们的区域仍参与遮挡判断: 挡住的控件标 `[covered]`, 点击点避开它们.
+   - App 自己的窗口 (`TYPE_APPLICATION_OVERLAY` 悬浮窗, PopupWindow) 和获得焦点的系统窗口 (展开的通知栏, 系统对话框) 照常输出.
+   - `snapshot --all` 输出焦点窗口以上的全部窗口, 包括系统层, 系统层的节点也有 ref, 可以用 @ref 操作. 只有这一条命令读系统层: 选择器, 动作后的差异和等待都只看默认范围. 所以 `--all` 之后的下一个动作, 窗口数和交付的树不同, 给完整快照.
+   - 以前只过滤贴边的窄条 (状态栏, 导航栏), 其余系统窗口都输出. 小米上已确认状态栏 (systemui) 和手势导航条 (miui.home) 都是 `TYPE_SYSTEM`; 红米 API 36 上无障碍悬浮菜单是 systemui 的 `FloatingMenu` 窗口 (`TYPE_NAVIGATION_BAR_PANEL`, 对应 `TYPE_SYSTEM`).
 6. toast 不用特殊处理: 测试机上 toast 显示期间窗口列表没有变化 (toast 不可触摸, 不进无障碍窗口列表). toast 走事件, 见 "toast".
 7. 每个窗口输出一行标题 `# "<窗口标题>" (<包名>)`, 标题为空时只写包名, 都为空时写 `# window <id>`. 带包名是为了让 agent 一眼看出前台 App 换没换, 不用另外跑 `dumpsys`.
 8. 输出顺序: 焦点窗口在前, 比它高的窗口按层级从低到高跟在后面 (所以键盘行在最后).
@@ -128,7 +133,7 @@
 - 保留的节点: 可交互 (clickable, long-clickable, editable, checkable, scrollable), 或有 text / content-desc.
 - 不可见的节点 (`isVisibleToUser()` 为 false) 和它的子树不输出, 和系统 `uiautomator dump` 一样. 否则 ViewPager 的屏外页, 列表里滚出屏幕还没回收的项都会混进来.
 - 纯布局容器 (不可交互也没文字) 不输出, 子节点上提一层, 缩进表示层级.
-- 合并文字: 可点击或可长按的节点 (不可编辑, 不可滚动) 自己没有 text / desc, 里面 (只看可见的) 也没有别的可交互节点时, 把里面每个节点的文字 (没有文字就用描述) 用 ` | ` 拼成它的文字, 子节点不再单独输出. 列表项因此一行就够.
+- 合并文字: 可点击或可长按的节点 (不可编辑, 不可滚动) 自己没有 text / desc, 里面 (只看可见的) 也没有别的可交互节点时, 把里面每个节点的文字 (没有文字就用描述) 用 ` | ` 拼成它的文字, 子节点不再单独输出. 列表项因此一行就够. 拼之前的每一段另外记下, 给 `text=` 选择器用 (见 "选择器").
 - 输出的节点都带 ref, 只有判定为 `[covered]` 的不带 (遮挡见 "动作: 点在哪里"). 不输出坐标, 省 token.
   - ref 的意思是 "可以点这里", 不是 "App 声明了可交互". WebView (H5) 页面的按钮, 放在自己处理触摸的容器里的文字, 在无障碍树里常常不是 clickable, 只给可交互节点 ref 的话 agent 就点不到它们.
   - 不给不可交互的节点加标记, agent 靠类名 (`Button`, `TextView`) 和文字判断. 点了没反应的结果就是 `no UI change`, 没有坏处.
@@ -179,11 +184,11 @@
 不知道 ref 时 (刚用 `am start` 打开页面, 要找的控件还在屏幕外, 等一段文字出现), 用选择器指定控件.
 
 - 写法, 每个选择器只有一项:
-  - `text=文字`: 快照引号里显示的内容和它完全相等. 比的是节点文字 (合并后的文字也算, 输入框显示提示时就是提示文字) 或描述, 任一个相等就算.
+  - `text=文字`: 快照引号里显示的内容和它完全相等. 比的是节点文字 (合并后的文字也算, 输入框显示提示时就是提示文字), 描述, 或合并前的某一段, 任一个相等就算. 比合并前的段是因为同一个字段在列表里被合进卡片, 在详情页是单独的节点: 只比整行时, 同一个 `text=` 在一个页面能找到, 换个页面就找不到 (真机反馈). 按段比而不是把合并后的文字按 ` | ` 切开, App 文字里本身带 ` | ` 也不会切错.
   - `text~=文字`: 文字或描述包含它.
   - `id=名字`: 资源 id 短名相等, 即快照里 `#` 后面的部分 (`com.example:id/iv_close` 写 `id=iv_close`). 快照只在没文字时显示资源 id, 但匹配不受这个限制, 所有节点都比. 密码框没有文字, 只能用它.
 - 不做大小写, 空白, 全角半角的归一化, 照原样比.
-- 只在快照会输出的节点里找: 焦点窗口和比它高的窗口, 精简后保留的节点 (见 "快照: 读哪些窗口" 和 "快照: 节点"). 快照里看不到的, 选择器也找不到.
+- 只在快照 (不带 `--all`) 会输出的节点里找: 焦点窗口和比它高的窗口 (不含系统层), 精简后保留的节点 (见 "快照: 读哪些窗口" 和 "快照: 节点"). 快照里看不到的, 选择器也找不到.
 - 用在 `tap`, `fill`, `scroll` 的目标上时, server 当场读一次树来找, 不用上一次交付的树, 所以不需要先 `snapshot`. 只读一次, 不等界面稳定: 页面还在加载时先 `wait`.
   - 找到 0 个报 `not_found`, 多于 1 个报 `ambiguous` (带个数), 都不执行动作. 不按 "可点击的优先" 之类的规则猜, 换更具体的写法, 或 `snapshot` 后用 @ref.
   - 读到的树不完整 (有 `[partial]` 窗口) 时, 只找到 1 个也报 `ambiguous`: 读不到的部分可能还有一个, 唯一性无法确认. 1 个都没找到时 `not_found` 的 message 注明有部分读不到.
@@ -209,11 +214,21 @@
 - `tap @ref` 和 `tap X Y` 走同一条路: 往坐标注入触摸 (按下 50 ms 后抬起). 不用 `ACTION_CLICK`, 它在自定义控件上经常不生效. `tap X Y` 在屏幕外报 `bad_request`.
 - `tap --long` 同一条路, 按住 1 秒再抬起. 不读系统设置: 读设置要 Context, 1 秒已经超过默认阈值 (400 ms) 和无障碍里的 "中" 档. 用户把长按延迟设成 "长" (1.5 秒) 时用 `--hold 2s`. `--hold` 范围 1 ms 到 10 s, 短于系统长按阈值就是普通点击. 1 秒的默认值只在 Go 里, 协议里一律是 `hold_ms`.
 - `scroll` 也是注入滑动, 不用 `ACTION_SCROLL_*` 动作, 理由同 tap. 不给目标时用焦点窗口的可见区域 (不是整个屏幕, 免得从键盘或导航栏上起手). `up` 表示看上面的内容 (手指往下拖), `down` 相反; `left` 表示看左边的内容 (手指往右拖), `right` 相反. 横向滑动的起点离区域边缘 1/6 宽度 (全屏时 180 px), 避开系统的边缘返回手势.
-- 滑动: 300 ms 内分 10 步移动, 到终点后停 100 ms 再抬起, 抬起时没有速度, 不触发惯性滚动. 这样每次滚动的距离可预期 (纵向约半个可见区域, 横向约 2/3), 前后两屏有重叠, 不会跳过列表项.
-- 触摸事件用手指工具类型 (`TOOL_TYPE_FINGER`), 来源 `SOURCE_TOUCHSCREEN`, 每个事件都同步注入 (`injectInputEvent(event, true)`).
-- 下拉刷新不单独做命令: 列表已在顶部 (没有 `up` 方向) 时再 `scroll up`, **可能**触发下拉刷新, 也可能只是边缘回弹. 刷新有没有触发, 有没有完成, adbx 判断不了 (刷新圈一般不在控件树里, 数据要等网络), 不报 "刷新成功". agent 看差异, 没变化就隔一会儿再 `snapshot`.
+- 滑动: 300 ms, 到终点后停 100 ms 再抬起, 抬起时没有速度, 不触发惯性滚动. 这样每次滚动的距离可预期 (纵向约半个可见区域, 横向约 2/3), 前后两屏有重叠, 不会跳过列表项.
+- 移动 (`scroll`, `swipe`, `drag`, `pinch` 共用, 在 `Motion.java`):
+  - 每帧发一个移动事件. 帧长取屏幕支持的最高刷新率 (`Display.getSupportedModes()`): 红米 API 36 空闲时 60 Hz, 一被触摸就切到 120 Hz, 动作前读到的当前刷新率偏低; 按最高刷新率发, 每一帧都有新位置, 多出来的事件 App 会合并到同一帧. 屏幕报不出刷新率时报 `internal`.
+  - 按绝对时间排: 第 k 个事件在移动开始后 k 帧发, 某次注入慢了就跳到下一个帧边界, 不补发错过的帧, 手势总时长不会被拉长. 位置按发出那一刻已用的时间算, 不按第几步算.
+  - 缓入缓出 (smoothstep, `3t² - 2t³`): 起步和结束都慢, 中间最快 (平均速度的 1.5 倍). 结束时手指已经停下, 列表不会急停.
+  - 移动事件不等结果 (`injectInputEvent(event, false)`, 进了系统的输入队列就返回), 按下, 最后一次移动和抬起仍同步注入. 同步注入要等 App 处理完才返回, 而 App 只在下一帧统一处理移动事件, 所以每个同步的移动都要等一帧以上: 旧版每步 30 ms 的 sleep 加上十几 ms 的注入, 实际每 41.6 ms (5 帧) 才动一次. 队列按注入顺序分发, 同步的抬起返回时前面的移动都已处理完, 动作完整结束后才开始等稳定这一点不变.
+  - 终点停 100 ms: 系统的 `VelocityTracker` 把超过 40 ms 没有移动当成手指已停 (`ASSUME_POINTER_STOPPED_TIME`), 抬起时速度为 0; 真机上抬起后没有一帧惯性 (见 "真机验证"). 拖动也需要这段停顿让目标识别放下的位置.
+- 触摸事件用手指工具类型 (`TOOL_TYPE_FINGER`), 来源 `SOURCE_TOUCHSCREEN`. 除了上面的移动事件, 都同步注入 (`injectInputEvent(event, true)`).
+- 下拉刷新不单独做命令: 列表已在顶部 (没有 `up` 方向) 时再 `scroll up`, 手指从可见区域 1/4 高度拖到 3/4, 就是一次下拉, 按比例算, 和分辨率无关. 真机上 (业务 App A 的列表, 带文字的经典刷新头) 触发了刷新: 差异里出现 "正在刷新…" 和 "上次更新" 两行, App 的网络日志里重新请求了第一页.
+  - 等刷新结束用 `wait --gone @ref`, ref 是下拉后差异里新出现的刷新头那一行: 不依赖文字, 每个 App 的刷新头文字不同 (正在刷新, 刷新中, 加载中, 英文). 见 "等待".
+  - 刷新快时, 刷新头在动作的等稳定期间就出现又消失, 差异是 `no UI change` (真机上连续两次下拉, 第二次就是这样). 刷新头不在控件树里 (SwipeRefreshLayout 的刷新圈) 时也没有那一行, 只能等预期的新内容.
+  - 所以 `wait --gone @ref` 只适用于刷新头是带文字控件的 App (经典下拉头). 哔哩哔哩首页是 SwipeRefreshLayout 式的刷新圈, 控件树里一直没有它; 它刷新约 1.2 s 就完成, 在 `scroll up` 的等稳定期间结束, 返回的已经是刷新后的内容 (列表项全换了, 给完整快照).
+  - 刷新有没有触发, 有没有完成, adbx 仍然判断不了 (也可能只是边缘回弹, adbx 看不到网络), 不报 "刷新成功".
 - 注入: 每个注入事件 (按下, 移动, 抬起, 按键按下和抬起) 都检查 `injectInputEvent` 的返回值.
-  - 返回 false 报 `inject_failed`. false 不代表事件没送到: 它内部吞掉 `RemoteException` 时返回 false, 同步等待目标处理超时也返回 false (事件可能已经分发), 所以这时 `dispatched` 为 true.
+  - 返回 false 报 `inject_failed`. false 不代表事件没送到: 它内部吞掉 `RemoteException` 时返回 false, 同步等待目标处理超时也返回 false (事件可能已经分发), 所以这时 `dispatched` 为 true. 不等结果的移动事件返回 false 表示没进输入队列; 这时按下已经送出, `dispatched` 同样为 true.
   - 抛 `SecurityException` 报 `inject_denied` (小米没开 "USB 调试(安全设置)" 时就是这个). 这是注入前的权限检查, 事件确定没送出.
   - 任何事件 (包括第一个按下) 失败 (返回 false 或抛任何运行时异常), 而之前已经有注入调用返回过 (`dispatched` 为 true, 事件可能已送到) 时, 补发触摸取消 (`ACTION_CANCEL`) 或再发一次按键抬起, 补发失败写日志, 报原来的错误, 不报成功. 第一个按下就被拒绝 (`inject_denied`) 时什么都没送出, 不补发.
   - 注入的 `MotionEvent` 由调用方回收 (`injectInputEvent` 的文档要求), 每个事件注入后立即 `recycle()`.
@@ -226,10 +241,12 @@
 
 ### 手势
 
-- `swipe X1 Y1 X2 Y2`: 按下, 按住 `--hold` (默认 0), 在 `--duration` (默认 300 ms, 最长 10 s) 内匀速移动 (每 30 ms 一个移动事件), 到终点停 100 ms 再抬起. 和 `scroll` 一样不带惯性, 想要惯性就把 `--duration` 设短 (比如 50ms), 但停顿仍会消掉大部分速度. 两个坐标都要在屏幕内, 否则 `bad_request`.
+- `swipe X1 Y1 X2 Y2`: 按下, 按住 `--hold` (默认 0), 在 `--duration` (默认 300 ms, 最长 10 s) 内移动 (见 "动作和等待" 的移动), 到终点停 100 ms 再抬起. 两个坐标都要在屏幕内, 否则 `bad_request`.
+  - 任何 `--duration` 都不带惯性 (真机核实, 见 "真机验证"): 终点的停顿让抬起时速度为 0, 缓出也让结束时的速度接近 0. 以前文档说 "想要惯性就把 `--duration` 设短", 不对: 旧版 50 ms 只够发 1 个移动事件 (每步 30 ms), 列表根本没动. 不加惯性选项: `scroll` 和 `swipe` 都要滑动距离可预期; 要惯性 (快速甩列表) 用 `adb shell input swipe X1 Y1 X2 Y2 50`, 它到终点立刻抬起, 带着速度.
 - `drag 起点 终点`: 和 `swipe` 同一个协议命令, 两头是目标 (`@ref` 或选择器), 按 "动作: 点在哪里" 的规则各取一个点 (可见区域中心). 两头都在注入前确认, 任何一头失败都不注入. 默认先按住 1 秒 (列表拖动排序, 桌面图标都要先长按才进入拖动), 再用 1 秒移过去 (慢一点, 列表才来得及跟着换位), 停 100 ms 让目标识别到放下的位置. `--hold 0s` 就是两个元素之间的普通滑动, 比如拖滑块.
 - 拖动过程中界面在变 (列表换位, 自动滚动), 终点是按下前算好的位置, 不会跟着移动.
 - `pinch [目标] in|out`: 在目标的可见区域 (不给目标时焦点窗口的可见区域) 里取面积最大的矩形, 两根手指在它的中心水平线上, 离中心从短边的 1/10 移到 2/5 (`out`, 放大) 或反过来 (`in`, 缩小), 500 ms. 短边不到 200 px 报 `not_visible`. 事件顺序: 第一指 `ACTION_DOWN`, 第二指 `ACTION_POINTER_DOWN`, 双指 `ACTION_MOVE`, 第二指 `ACTION_POINTER_UP`, 第一指 `ACTION_UP`; 中途失败补发 `ACTION_CANCEL`.
+- 目标不处理缩放时, 第一根手指按下后只在横向移动, 没离开按下的控件, 抬起时可能被当成点击: 真机上对业务 App A 的列表 `pinch id=rv_list out`, 打开了中心偏左那一项的详情页 (新旧两版都这样). adbx 不判断目标能不能缩放.
 
 ### 键盘
 
@@ -248,7 +265,7 @@
 
 ### 等待
 
-`wait 选择器` 等一段文字或一个控件出现, `wait --gone 选择器` 等它消失 (加载圈, "提交中"). 解决 "要等网络的页面" 里 500 ms 内没反应就先返回的问题, 不用 agent 反复 `snapshot`.
+`wait 选择器` 等一段文字或一个控件出现, `wait --gone 选择器` 等它消失 (加载圈, "提交中"), `wait --gone @ref` 等上一次输出里的某个控件消失 (下拉后的刷新头). 解决 "要等网络的页面" 里 500 ms 内没反应就先返回的问题, 不用 agent 反复 `snapshot`.
 
 - 每 200 ms 读一次树 (和等稳定同样的读法: 先 `clearCache()`), 看条件成立没有. 成立后再按 "界面稳定的判定" 等稳定, 刚才那次读取就是等稳定的第一次采样 (不再从头读). 在稳定的树上再查一次, 仍成立才算成功; 等稳定的过程中又变回去 (闪一下就没了), 继续轮询.
 - 等稳定用完预算而最后一次读取失败时报那次读取的错误 (见 "界面稳定的判定"), 当作没成立继续轮询. 屏幕一直在变但读得到时 (动画, 倒计时), 用最后一次读到的树判断, 结果带 `unstable`.
@@ -257,6 +274,15 @@
 - 成功时和动作一样, 对上一次交付的树给差异或完整快照 (见 "差异和完整快照"), 前面加 `match` 行列出匹配的节点. `--gone` 没有 `match` 行.
 - `--timeout` 默认 10 s, 最长 20 s. 加上之后最多 5 s 的等稳定, 仍在命令总共 30 s 之内. 到时间条件没成立报 `wait_timeout`, message 写明最后一次没成立的原因 (`not on screen`, `still on screen`, `screen only partly readable`, 或读取失败的错误码).
 - 不注入任何事件, 不算动作: 失败响应没有 `dispatched`.
+
+`wait --gone @ref`:
+
+- 为什么: 等刷新头消失原来只能写 `wait --gone "text~=正在刷新"`, 每个 App 的文字不同, agent 得先猜文字. 下拉后的差异里本来就有刷新头那一行和它的 ref, 等这一行消失不依赖文字.
+- ref 按 "ref" 的规则查: 不在上一次交付的树里, 或来自别的 server 进程, 报 `stale_ref`. 不做执行前的内容确认: 不动它, 只看它在不在.
+- 按控件身份找 (和 ref, 差异同一套身份, 见 "ref"), 在读到的树里找不到这个控件才算消失, 也就是差异里会出现它的 `-` 行. 只是文字变了 (`正在刷新…` 变成 `刷新完成`, 差异里是 `~` 行) 不算消失; 要等文字变掉用选择器. 按身份而不按内容, 是为了和差异对得上, 也不会因为一个一直在变的数字 (进度百分比) 提前返回.
+- 只能和 `--gone` 一起用: ref 来自上一次输出, 控件已经在屏幕上了, 等它出现没有意义. 没带 `--gone` 时 Go 报用法错误 (退出码 2), server 报 `bad_request`.
+- ref 在系统层 (只有 `snapshot --all` 会给系统层 ref) 时报 `bad_request`: `wait` 不读系统层, 那个控件一读就 "消失" 了, 会假成功.
+- 其余和选择器的 `--gone` 一样: 要求树完整, 读取失败继续轮询, 成立后等稳定再确认, 超时报 `wait_timeout ... still on screen`.
 
 ### 滚动到目标
 
@@ -267,11 +293,13 @@
 - 每次滑动和不带 `--until` 的 `scroll` 一样. 每次滑动前 (包括第一次, 前面等稳定花了时间) 重新确认容器 (和 ref 的执行前确认相同) 并重新算滑动路径: 折叠标题栏之类会让列表位置跟着变. 不给目标时, 滑动前焦点窗口必须还是上一棵稳定的树里的那个, 换了就报 `page_changed`, 不往 agent 没见过的窗口上滑.
 - 等稳定用完预算而最后一次读取失败时直接报那次读取的错误 (见 "界面稳定的判定"), 不拿旧树判断找到没有或到头没有.
 - 停止条件, 都报 `not_found`, message 写明是哪种:
-  - 滑了 10 次, 或已用 20 s, 还没找到. 位置停在那里, 再执行一次接着滑.
+  - 滑满上限, 还没找到. 位置停在那里, 再执行一次接着滑, 或加大 `--max`.
+- 上限: 最多滑 `--max` 次 (协议里 `max_swipes`, 1 到 50, 默认 10), 并且总时间不超过预算. 预算 20 s, `--max` 超过 10 时每多 1 次多 2 s; Go 端命令的时限同样从 30 s 起每多 1 次多 2 s, 留出最后一次滑动和等稳定的时间. 一次滑动加等稳定一般 1.2 到 1.5 s, 每次 2 s 有余量. 默认值和 2 s 的增量 server 和 Go 各写一份, 改的时候一起改.
+- 为什么要能调: 真机反馈里几十条的列表从底部回到顶部, 10 次不够, 只能重复执行; 中间一次输出被丢掉, agent 没看到 `scroll_limit`, 以为已经到顶. 默认值不变, 免得无限加载的列表一条命令滑很久. 没到头的失败退出码都是 1, message 提示再执行或加大 `--max`.
   - 屏幕没变: 滑动前后两棵稳定并且完整 (没有 `[partial]` 窗口) 的树完全一样, 并且每个节点的位置也一样. 两棵树都缺了同样的部分时, 缺的部分可能在动, 不能算没变; 一直读不全时会滑满上限, message 注明读不全所以认不出到头 (稳定判定不比位置, 这里要比: 列表项比屏幕高时, 滑半屏后可见的节点可能还是那几个, 只是位置变了). 有一棵没稳定 (`unstable`) 时不判断. 一般是到头了; 但只有一个比屏幕还高的节点 (长文章的 TextView) 时, 它的位置按可见部分算, 滑动前后也一样, 认不出在动, 所以 message 只说 "屏幕没变" 和这两种可能, 不断言到头.
 - 滑动后焦点窗口换了 (进了别的页面, 弹出对话框) 立刻停, 报 `page_changed`, 不在 agent 没见过的页面上接着滑. 真机上桌面第一页再往左滑会打开负一屏 "智能助理", 弹出隐私协议对话框; 没有这条时 adbx 在对话框上又滑了两次.
 - 滑过之后失败的 `dispatched` 为 true. 中途一直读不到树 (比如页面切走了) 直接报那个错误.
-- 列表里有一直在变的内容 (倒计时, 轮播) 时, 树一直不稳定, 认不出到头, 会滑满 10 次或 20 s.
+- 列表里有一直在变的内容 (倒计时, 轮播) 时, 树一直不稳定, 认不出到头, 会滑满上限.
 - 动作前没交付过树时 (刚 `open` 完就动作), 动作后给完整快照 (`view` 为 `full`), 不给差异: agent 没见过前面的树, 差异对它没用.
 
 ### 差异和完整快照
@@ -357,7 +385,7 @@ toast 不在控件树里, 从无障碍事件拿.
   - `false`: 确定没执行 (`stale_ref`, `target_changed`, `covered`, `disabled`, 找目标时的 `not_found` 和 `ambiguous`, `inject_denied` 等), 可以修正后重试.
   - `true`: 执行了或可能执行了: 至少有一次注入调用已经返回 (不论返回值), 或已经调了 `ACTION_SET_TEXT`, 之后失败 (比如注入中途失败, 动作后读树得到 `root_unavailable`, 组响应出错). agent 应该先 `snapshot`, 不要直接重试.
   - 没有这个字段的失败 (`busy`, 请求本身读不了或不是合法 JSON) 都发生在接收请求之前, 等于 `false`.
-- Go 端每条命令总超时 30 s, 超时报 `timeout`. 这时动作是否执行未知, 提示 agent 先 `snapshot` 再决定. 因为不排队, 超时后不会再有排着的旧请求冒出来执行, 只有超时时正在处理的那一条会做完.
+- Go 端每条命令总超时 30 s (`scroll --max` 超过 10 次时更长, 见 "滚动到目标"), 超时报 `timeout`. 这时动作是否执行未知, 提示 agent 先 `snapshot` 再决定. 因为不排队, 超时后不会再有排着的旧请求冒出来执行, 只有超时时正在处理的那一条会做完.
 - 有人同时手动操作手机时: 带 ref 的动作有执行前确认 (见 "ref"); `tap X Y`, 不带 ref 的 `scroll` 和 `key` 没有这层保护. 差异里会混进手动造成的变化, adbx 分不清.
 
 ## 输出
@@ -376,6 +404,7 @@ toast 不在控件树里, 从无障碍事件拿.
 ```
 {"cmd":"hello","idle_exit":600}
 {"cmd":"snapshot"}
+{"cmd":"snapshot","all":true}
 {"cmd":"tap","ref":"kqm3"}
 {"cmd":"tap","x":540,"y":1200}
 {"cmd":"tap","ref":"kqm3","hold_ms":1000}
@@ -390,10 +419,12 @@ toast 不在控件树里, 从无障碍事件拿.
 {"cmd":"scroll","dir":"up"}
 {"cmd":"scroll","sel":{"id":"rv_list"},"dir":"down","until":{"text_contains":"张三"}}
 {"cmd":"scroll","dir":"down","to_end":true}
+{"cmd":"scroll","dir":"up","to_end":true,"max_swipes":30}
 {"cmd":"fill","ref":"kqm1","text":"你好"}
 {"cmd":"fill","sel":{"text":"请输入手机号"},"text":"13800000000"}
 {"cmd":"wait","sel":{"text":"提交成功"},"timeout_ms":10000}
 {"cmd":"wait","sel":{"id":"pb_loading"},"gone":true,"timeout_ms":10000}
+{"cmd":"wait","ref":"kqm16","gone":true,"timeout_ms":10000}
 {"cmd":"key","key":"back"}
 {"cmd":"shutdown"}
 ```
@@ -403,8 +434,8 @@ toast 不在控件树里, 从无障碍事件拿.
 - 除 `hello` 和 `shutdown` 外, 每个请求都带 `"sha256":"<内嵌 dex 的 sha256>"` (见 "dex 部署和版本"), 上面的例子省略了.
 
 - 目标: `ref` 或 `sel` 二选一 (`tap` 还可以是 `x` 和 `y`). 选择器对象只能有一个键: `text`, `text_contains` 或 `id`, 值是非空字符串.
-- `wait` 的 `timeout_ms` 必填, 1 到 20000. 默认值 10 s 由 Go 填.
-- `tap` 的 `hold_ms` 可选, 1 到 10000, 不给是普通点击 (50 ms). `swipe` 的 `from` 和 `to` 各是一个对象, 写 `ref`, `sel` 或 `x` 和 `y`; `hold_ms` (0 到 10000) 和 `duration_ms` (1 到 10000) 必填, 默认值由 Go 填. `scroll` 的 `until` 和 `to_end` 只能给一个. `screenshot` 的 `format` 必填, `png` 或 `jpeg`.
+- `wait` 的 `timeout_ms` 必填, 1 到 20000. 默认值 10 s 由 Go 填. `wait` 的 `ref` 只能和 `"gone":true` 一起给, 和 `sel` 二选一.
+- `tap` 的 `hold_ms` 可选, 1 到 10000, 不给是普通点击 (50 ms). `swipe` 的 `from` 和 `to` 各是一个对象, 写 `ref`, `sel` 或 `x` 和 `y`; `hold_ms` (0 到 10000) 和 `duration_ms` (1 到 10000) 必填, 默认值由 Go 填. `scroll` 的 `until` 和 `to_end` 只能给一个; `max_swipes` (1 到 50) 只能和它们之一一起给, 不给是 10. `snapshot` 的 `all` 可选, 布尔值. `screenshot` 的 `format` 必填, `png` 或 `jpeg`.
 
 响应:
 
@@ -440,7 +471,7 @@ shutdown:
 - `changes` 每项: `op` (`add`, `remove`, `change`), `window` (窗口 id), `node` (`remove` 时是消失前的内容). server 已按界面从上到下排好.
 - `dispatched` 只在动作请求 (tap, scroll, fill, key, swipe, pinch, hide_keyboard) 被接收后失败时出现, 含义见 "并发和手动操作". `wait` 不是动作, 没有这个字段.
 - toast: `{"text":"提交成功","pkg":"com.example.app","ago_ms":1200}`, 没有可读文字时 `text` 为空字符串.
-- 窗口: `{"id":1,"type":"app","title":"...","pkg":"...","partial":false,"nodes":[...]}`. `type`: `app`, `system`, `ime` (键盘, `nodes` 为空), `other` (无障碍浮层, 分屏分隔条等).
+- 窗口: `{"id":1,"type":"app","title":"...","pkg":"...","partial":false,"nodes":[...]}`. `type`: `app`, `system`, `ime` (键盘, `nodes` 为空), `other` (无障碍浮层, 分屏分隔条等). 不带 `all` 时只有焦点窗口能是 `system` 或 `other`.
 - 节点: `ref` (没被挡住时才有), `depth`, `cls`, `text` (完整, 合并后的文字也放这里, 密码框不给), `desc`, `rid` (资源 id 短名), `flags` (字符串数组, 如 `"checked"`, `"scroll:up,down"`). 空的 `text`, `desc`, `rid`, `flags` 省略.
 
 错误码和含义见 README 的 "错误码", 协议里的 `code` 和文字输出里的一样.
@@ -470,12 +501,14 @@ server/src/adbx/     手机端 Java 源码
   Server.java        socket, 对端 uid 检查, busy, 空闲退出, shutdown
   Commands.java      各命令, 动作前确认, 选差异还是完整快照
   Settle.java        等界面稳定和采样时机, 不依赖 Android 类
+  Motion.java        手势移动事件的时间和位置 (每帧一个, 缓入缓出), 不依赖 Android 类
   Timing.java        分段计时日志 (默认关)
   Screen.java        读窗口和精简树, 遮挡和可见区域
   Content.java       节点内容 (类名, 文字, 合并文字, 是否可交互), 快照和动作前确认共用
   Win.java Node.java Tree.java   窗口, 节点, 树
   Refs.java          ref 分配和查找 (只保存上一次交付的树)
   Selector.java      选择器的解析和匹配
+  Lookup.java        wait 和 scroll --until 要找的东西: 选择器, 或 wait --gone 的 ref
   Diff.java          节点差异
   Input.java         注入触摸和按键
   Toasts.java        toast 事件队列
@@ -503,7 +536,7 @@ scripts/build.sh --release            # 再打 5 个平台的发布包到 build/
 它依次:
 
 1. 用 JDK 17 的 `javac --release 8` 编译 `server/src`, `$ANDROID_HOME/platforms/android-35/android.jar` 放在 classpath 上. 不能放 bootclasspath: android.jar 里的 `LambdaMetafactory` 没有 `metafactory`, javac 编译 lambda 会失败;
-2. 把不依赖 Android 类的 `Settle.java` 和 `server/test` 里的测试用普通 `javac` 编译, `java` 运行 (没有测试框架, 失败时退出码非 0, 脚本停下);
+2. 把不依赖 Android 类的 `Settle.java`, `Motion.java` 和 `server/test` 里的测试用普通 `javac` 编译, `java` 运行 (没有测试框架, 失败时退出码非 0, 脚本停下);
 3. 用 `$ANDROID_HOME/build-tools/36.1.0/d8 --min-api 34` (d8 一般不在 PATH 上) 转成 `build/adbx-server.dex`;
 4. `go vet`, `go test`, 再 `go build -trimpath -ldflags "-s -w -X main.version=..."` 编出 `build/adbx`. 去掉调试信息后约 3.5 MB (不去约 5.2 MB), 代价是崩溃栈没有源码行号;
 5. `--install DIR`: 先复制成 `DIR/adbx.tmp` 再改名覆盖 (原地覆盖正在运行或已签名的可执行文件可能把它弄坏), 然后跑一次 `DIR/adbx version` 确认;
@@ -551,7 +584,7 @@ android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑
 ## 待定
 
 - 等待的参数 (500 ms 不变, 最长 5 s, 采样间隔 200 ms) 目前在设置类页面上够用, 遇到网络页面, 动画多的页面再调.
-- Codex 提的其他提速 (2026-12-15) 还没做, 先看分段计时的数据: 用无障碍事件安排采样时机, `scroll --until` 中间的滑动不等完整的稳定, `snapshot --now` (不等稳定读一次), 手势按绝对时间排每一步, 合并文字时不重复遍历子节点.
+- Codex 提的其他提速 (2026-12-15) 还没做, 先看分段计时的数据: 用无障碍事件安排采样时机, `scroll --until` 中间的滑动不等完整的稳定, `snapshot --now` (不等稳定读一次), 合并文字时不重复遍历子节点. (手势按绝对时间排每一步已做, 见 "动作和等待" 的移动.)
 
 ## 真机验证
 
@@ -605,3 +638,30 @@ android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑
 - 提速 (每组 10 到 15 次的中位数, 设置首页): 旧版 `snapshot` 约 735 ms, 新版约 625 ms; `wait` 已在屏幕上的文字约 800 ms 降到约 630 ms. 来自深度优先预取和采样时机调整, 见 "界面稳定的判定".
 
 没在真机上触发的新分支: 控件窗口掉到焦点窗口后面报 `covered` (展开通知栏时 HyperOS 上旧节点 `refresh()` 直接失败, 报的是 `stale_ref`; 设置里改设备名称是新页面不是对话框), `fill_unverified`, 写响应失败后不提交 ref 和 toast, 中途 `FAIL device offline`, socket 截止时间先到的超时, 读树超过 10000 个节点或 256 层, 等稳定最后一次读取失败时报错, 两棵不完整的树不算到头, 第一个按下返回 false 后补发取消, `keyboard` 找不到焦点窗口. 这些按代码和单元测试确认 (等稳定的时序在 `server/test` 里用假时钟测).
+
+系统层, `text=` 按段匹配, `scroll --max`, 下拉刷新 (2026-12-15, 红米 API 36, 业务 App A 的列表页和详情页, 只做查看类操作):
+
+- 系统层: 默认快照只有 App 一个窗口; `snapshot --all` 多出状态栏 (systemui), 手势导航条 (miui.home) 和无障碍悬浮菜单 (systemui) 三个窗口, 节点带 ref. `wait --timeout 1s "text=Activity 记录"` (菜单里的条目) 报 `wait_timeout`, 选择器找不到它; 整个过程里那个无障碍服务一直开着. `--all` 之后的下一个 `wait` 给完整快照, 再下一个是 `no UI change`.
+- `text=`: 列表页 `wait text=移出仓库` 匹配 5 张卡片 (合并前的一段); `tap text=移出仓库` 报 `ambiguous`, 没点; `tap` 卡片单号那一段进了详情页.
+- `scroll --max`: 列表 `scroll down --to-end --max 30` 滑满 30 次约 41 秒, 报 `scroll_limit` (列表还在分页加载); `scroll up --to-end --max 50` 约 42 秒回到顶部并停下 (屏幕不再变化).
+- 下拉刷新: 在顶部 `scroll up`, 差异里出现 "正在刷新…" 刷新头, App 的网络日志里重新请求了第一页; `wait --gone "text~=正在刷新"` 等到刷新头消失.
+- 命令行: `scroll down --max 3` (没有 `--until` / `--to-end`) 退出码 2.
+
+滑动和 `wait --gone @ref` (2026-12-15, 红米 API 36, 业务 App A 的列表页, 只做查看类操作):
+
+- 滑动帧数: 每次 `scroll` 前 `dumpsys gfxinfo <包名> reset`, 之后读 `framestats`, 看列表页窗口里由输入事件触发的帧 (`InputEventId` 非 0). 屏幕触摸时 120 Hz (一帧 8.3 ms).
+
+  | | 旧版 (每 30 ms 一步, 同步注入) | 新版 (每帧一个, 移动不等结果, 缓入缓出) |
+  |---|---|---|
+  | 一次 `scroll` 的输入帧 | 11 (4 次都一样) | 34 到 36 |
+  | 输入帧间隔 | 41.6 ms (5 帧), 9 处超过 1.5 帧 | 移动期间每帧一次; 超过 1.5 帧的只有终点那 100 ms 停顿 |
+  | 注入调用总耗时 | 147 到 173 ms / 13 个事件 | 72 到 89 ms / 39 个事件 |
+  | 掉帧 (`Janky frames`) | 每次 1 到 2 | 每次 0 到 1 |
+  | `scroll` 命令总耗时 | 1.2 到 1.3 s | 1.1 到 1.2 s |
+
+  录屏 (`screenrecord`, 逐帧比亮度差) 也一样: 旧版一次滑动画面变 9 次, 每次跳一大截; 新版变 30 次, 开头和结尾的变化小 (缓入缓出). 滑动距离不变: 前后截图做互相关, 同一条纵向 1000 px 的 `swipe`, 旧版两次都让列表移动 972 px, 新版 973 和 972 px (差的约 28 px 是触摸 slop).
+- `swipe` 的惯性: 同一路径 (列表中间, 纵向 1000 px) 来回各滑一次, 看列表第一项和抬起后还有没有帧. 旧版 `--duration 300ms` 滑过 2 项, `--duration 50ms` 只发了 1 个移动事件, 列表没动; 新版 300, 100, 50, 20 ms 滑过的距离都一样, 来回后回到原位, 抬起后 0 帧, 都没有惯性. 对照: `adb shell input swipe 720 2400 720 1400 50` 抬起后又渲染了 424 帧, 列表从 2024 年的单子甩到 2021 年的. 所以改了文档, 不加惯性选项 (见 "手势").
+- `wait --gone @ref`: 列表在顶部时 `scroll up`, 差异里出现 `+ @mqi16 TextView "正在刷新…"`, 接着 `wait --gone @mqi16` 读了 6 次树, 1.2 s 后返回, 差异里刷新头三行都是 `-`. 两条命令中间隔了几秒时, 刷新头已经收起, `wait` 0.7 s 直接返回. 连续第二次下拉时刷新在动作的等稳定期间就结束了, 输出 `no UI change`, 没有刷新头那一行.
+- `wait --gone` 的错误: 不带 `--gone` 的 `wait @ref` 退出码 2; 刷新头消失后再用它的 ref 报 `stale_ref`; 别的 server 的 ref 报 `stale_ref`; 还在屏幕上的列表 `--timeout 1s` 报 `wait_timeout: @mqi6 after 1000 ms: still on screen`; `snapshot --all` 里状态栏时钟的 ref 报 `bad_request ... is in a system layer`. 协议层: `ref` 和 `sel` 同时给, `ref` 不带 `gone`, `ref` 不是字符串, 都报 `bad_request`, 没有 `dispatched`.
+- 回归 (新版): `scroll down --until "text~=2024-12-06"` (8 s), `scroll up --to-end --max 30` (14 s, 回到顶部), `drag ... --hold 0s`, `swipe ... --duration 1s --hold 200ms`, `tap text=<单号>` 进详情页再 `key back`, 都正常. `pinch id=rv_list out` 打开了一个列表项的详情页, 旧版同样如此, 见 "手势".
+- 下拉刷新的通用性 (哔哩哔哩 `com.bilibili.app.in` 首页推荐, 同一天): 刷新控件是它自己的 `tv.danmaku.bili.widget.swiperefresh.SwipeRefreshLayout`, 刷新圈由布局自己画, 不是单独的控件 (`dumpsys activity top` 里没有对应的 View). 在顶部 `scroll id=recycler_view up` 时录屏, 按 200 ms 抽帧: 下拉开始约 0.4 s 后出现刷新圈, 转约 1 s, 约 1.6 s 时推荐整体换掉; 命令 3.1 s 返回, 输出是刷新后的完整快照, 没有刷新圈那一行, `wait --gone @ref` 用不上. 用 `input swipe` 下拉后马上 `snapshot`, 也是等稳定期间刷新就结束了 (2.6 s), 树里没有刷新相关的节点. 测试中 `input swipe` 在顶部甩动本身就是下拉, 推荐被刷新了多次.

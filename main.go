@@ -32,18 +32,27 @@ const (
 // commandTimeout. The server enforces the same limit.
 const maxGesture = 10 * time.Second
 
+// scroll --until and --to-end swipe at most --max times (default 10). Each swipe allowed past 10
+// adds perExtraSwipe to the command's time limit; the server's budget grows the same way.
+const (
+	defaultMaxSwipes = 10
+	maxMaxSwipes     = 50
+	perExtraSwipe    = 2 * time.Second
+)
+
 const usageText = `usage: adbx [-s SERIAL] <command> [args]
 
 commands:
   open [--idle 10m]              push and start the server (reuse it if already running)
-  snapshot [--full]              print the screen as text; elements get @refs
+  snapshot [--full] [--all]      print the screen as text; elements get @refs; --all also
+                                 prints system layers (status bar, banners, system overlays)
   tap [--long | --hold D] TARGET | X Y
                                  tap an element or a point, then print what changed; --long
                                  holds 1s, --hold holds D
-  scroll [TARGET] DIR [--until SEL | --to-end]
+  scroll [TARGET] DIR [--until SEL | --to-end] [--max 10]
                                  swipe inside an element (or the screen) toward DIR: up, down,
                                  left or right; --until repeats until SEL is on screen, --to-end
-                                 until the content stops moving
+                                 until the content stops moving, at most --max swipes (1 to 50)
   swipe X1 Y1 X2 Y2 [--duration 300ms] [--hold 0s]
                                  move one finger between two points
   drag SRC DST [--hold 1s] [--duration 1s]
@@ -51,9 +60,9 @@ commands:
   pinch [TARGET] in|out          two fingers on an element (or the screen): out spreads them
                                  (zoom in), in brings them together (zoom out)
   fill TARGET TEXT               replace the text of an input ("" clears it)
-  wait [--gone] [--timeout 10s] SEL
-                                 wait until SEL is on screen (--gone: until it is not), then
-                                 print what changed
+  wait [--gone] [--timeout 10s] SEL | wait --gone [--timeout 10s] @ref
+                                 wait until SEL is on screen (--gone: until it is not, or until
+                                 the element @ref names is gone), then print what changed
   key back|enter|home            press a key, then print what changed
   keyboard [hide]                print whether the keyboard is shown; hide closes it (back is
                                  pressed only while a keyboard is up)
@@ -64,8 +73,8 @@ commands:
   version                        print the adbx version and the embedded dex sha256
 
 TARGET: @ref from the last output, or SEL
-SEL: text=TEXT (text or description equals TEXT), text~=TEXT (contains TEXT),
-     id=NAME (resource id, as shown after #)
+SEL: text=TEXT (text, description or one " | " part of a merged item equals TEXT),
+     text~=TEXT (contains TEXT), id=NAME (resource id, as shown after #)
 
 device: -s SERIAL, else $ANDROID_SERIAL, else the only connected device`
 
@@ -77,8 +86,20 @@ type cliError struct {
 
 func (e *cliError) Error() string { return e.code + ": " + e.message }
 
-func timeoutError() *cliError {
-	return &cliError{code: "timeout", message: fmt.Sprintf("no response within %s", commandTimeout)}
+type limitKey struct{}
+
+// withLimit bounds a command and records the bound for its timeout message.
+func withLimit(limit time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	return context.WithValue(ctx, limitKey{}, limit), cancel
+}
+
+func timeoutError(ctx context.Context) *cliError {
+	msg := "no response in time"
+	if limit, ok := ctx.Value(limitKey{}).(time.Duration); ok {
+		msg = fmt.Sprintf("no response within %s", limit)
+	}
+	return &cliError{code: "timeout", message: msg}
 }
 
 // usageError means the command line itself is wrong: exit code 2.
@@ -154,15 +175,15 @@ func dispatch(args []string) error {
 		if len(rest) != 0 {
 			return &usageError{msg: "doctor takes no arguments"}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+		ctx, cancel := withLimit(commandTimeout)
 		defer cancel()
 		return cmdDoctor(ctx, serial)
 	}
-	run, err := parse(cmd, rest)
+	run, limit, err := parse(cmd, rest)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	ctx, cancel := withLimit(limit)
 	defer cancel()
 	d, err := resolveDevice(ctx, serial)
 	if err != nil {
@@ -173,8 +194,31 @@ func dispatch(args []string) error {
 
 type runner func(ctx context.Context, d *device) error
 
-// parse validates the arguments before anything touches adb.
-func parse(cmd string, args []string) (runner, error) {
+// parse validates the arguments before anything touches adb, and says how long the command may
+// take: commandTimeout, longer only for scroll --max past the default.
+func parse(cmd string, args []string) (runner, time.Duration, error) {
+	if cmd == "scroll" {
+		req, err := scrollRequest(args)
+		if err != nil {
+			return nil, 0, err
+		}
+		return send(req), scrollLimit(req), nil
+	}
+	run, err := parseCommand(cmd, args)
+	return run, commandTimeout, err
+}
+
+// scrollLimit is commandTimeout plus perExtraSwipe for each swipe --max allows past the default.
+func scrollLimit(req map[string]any) time.Duration {
+	n, ok := req["max_swipes"].(int)
+	if !ok || n <= defaultMaxSwipes {
+		return commandTimeout
+	}
+	return commandTimeout + time.Duration(n-defaultMaxSwipes)*perExtraSwipe
+}
+
+// parseCommand parses every command but scroll, which parse handles for its time limit.
+func parseCommand(cmd string, args []string) (runner, error) {
 	switch cmd {
 	case "open":
 		idle := 600
@@ -202,21 +246,21 @@ func parse(cmd string, args []string) (runner, error) {
 		}
 		return cmdClose, nil
 	case "snapshot":
-		full := false
-		pos, err := flagSpec{bools: map[string]*bool{"--full": &full}}.split(args)
+		full, all := false, false
+		pos, err := flagSpec{bools: map[string]*bool{"--full": &full, "--all": &all}}.split(args)
 		if err != nil {
 			return nil, err
 		}
 		if len(pos) != 0 {
 			return nil, &usageError{msg: "snapshot takes no arguments"}
 		}
-		return func(ctx context.Context, d *device) error {
-			return request(ctx, d, map[string]any{"cmd": "snapshot"}, full)
-		}, nil
+		req := map[string]any{"cmd": "snapshot"}
+		if all {
+			req["all"] = true
+		}
+		return func(ctx context.Context, d *device) error { return request(ctx, d, req, full) }, nil
 	case "tap":
 		return sendReq(tapRequest(args))
-	case "scroll":
-		return sendReq(scrollRequest(args))
 	case "swipe":
 		return sendReq(swipeRequest(args))
 	case "drag":
@@ -302,23 +346,37 @@ func scrollRequest(args []string) (map[string]any, error) {
 	toEnd := false
 	pos, err := flagSpec{
 		bools: map[string]*bool{"--to-end": &toEnd},
-		values: map[string]func(string) error{"--until": func(value string) error {
-			sel, ok := parseSelector(value)
-			if !ok {
-				return &usageError{msg: "--until needs " + selectorSyntax + ", got " + strconv.Quote(value)}
-			}
-			req["until"] = sel
-			return nil
-		}},
+		values: map[string]func(string) error{
+			"--until": func(value string) error {
+				sel, ok := parseSelector(value)
+				if !ok {
+					return &usageError{msg: "--until needs " + selectorSyntax + ", got " + strconv.Quote(value)}
+				}
+				req["until"] = sel
+				return nil
+			},
+			"--max": func(value string) error {
+				n, err := strconv.Atoi(value)
+				if err != nil || n < 1 || n > maxMaxSwipes {
+					return &usageError{msg: fmt.Sprintf("--max needs a number of swipes from 1 to %d", maxMaxSwipes)}
+				}
+				req["max_swipes"] = n
+				return nil
+			},
+		},
 	}.split(args)
 	if err != nil {
 		return nil, err
 	}
+	_, until := req["until"]
 	if toEnd {
-		if _, until := req["until"]; until {
+		if until {
 			return nil, &usageError{msg: "give --until or --to-end, not both"}
 		}
 		req["to_end"] = true
+	}
+	if _, max := req["max_swipes"]; max && !until && !toEnd {
+		return nil, &usageError{msg: "--max needs --until or --to-end"}
 	}
 	switch len(pos) {
 	case 1:
@@ -452,13 +510,15 @@ func waitRequest(args []string) (map[string]any, error) {
 		return nil, err
 	}
 	if len(pos) != 1 {
-		return nil, &usageError{msg: "wait needs one " + selectorSyntax}
+		return nil, &usageError{msg: "wait needs one " + selectorSyntax + ", or --gone and an @ref"}
 	}
-	sel, ok := parseSelector(pos[0])
-	if !ok {
-		return nil, &usageError{msg: "wait needs " + selectorSyntax + ", got " + strconv.Quote(pos[0])}
+	req := map[string]any{"cmd": "wait", "timeout_ms": timeout}
+	if err := parseTarget(pos[0], req); err != nil {
+		return nil, err
 	}
-	req := map[string]any{"cmd": "wait", "sel": sel, "timeout_ms": timeout}
+	if _, ref := req["ref"]; ref && !gone {
+		return nil, &usageError{msg: "wait @ref needs --gone: an element from the last output is on screen already"}
+	}
 	if gone {
 		req["gone"] = true
 	}
