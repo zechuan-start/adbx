@@ -2,13 +2,13 @@
 
 给 AI agent 用的安卓真机操作命令行. 作用类似 [agent-device](https://github.com/callstack/agent-device) 的 Android 部分, 但不往手机装任何 APK: 手机端是一个用 `app_process` 运行的 dex, 电脑端是一个 Go 单文件命令.
 
-状态: 第一版已实现, 要求 Android 14 (API 34) 及以上 (原因见 "界面稳定的判定"). 2026-12-14 在小米 API 35 上跑通 `open`, `snapshot`, `tap` (含 `--long` 和坐标), `scroll`, `fill` (中文, 清空), `key`, `close`, 空闲退出和版本升级. 2026-12-15 加了选择器, `wait`, `scroll --until` 和横向滑动 (见 "选择器", "等待", "滚动到目标"). 各项验证结果见 "首次真机验证". 同日加了 `doctor`, `version`, adb server 自动启动和发版流水线 (见 "安装和上手", "构建").
+状态: 第一版已实现, 要求 Android 14 (API 34) 及以上 (原因见 "界面稳定的判定"). 2026-12-14 在小米 API 35 上跑通 `open`, `snapshot`, `tap` (含 `--long` 和坐标), `scroll`, `fill` (中文, 清空), `key`, `close`, 空闲退出和版本升级. 2026-12-15 加了选择器, `wait`, `scroll --until` 和横向滑动 (见 "选择器", "等待", "滚动到目标"). 各项验证结果见 "首次真机验证". 同日加了 `doctor`, `version`, adb server 自动启动和发版流水线 (见 "安装和上手", "构建"), 以及 `swipe`, `drag`, `pinch`, `keyboard`, `screenshot`, `tap --hold`, `scroll --to-end` (见 "手势", "键盘", "截图"). 协议 MIT. 各版本的改动见 [CHANGELOG.md](CHANGELOG.md).
 
 ## 安装和上手
 
 使用者只需要一个 `adbx` 文件, 不用装 JDK, Android SDK 和 Go. 前提:
 
-- 电脑上有 adb (Android SDK Platform-Tools, macOS 可以 `brew install android-platform-tools`), 在 PATH 里. adb server 没在运行时 adbx 会自己 `adb start-server`.
+- 电脑上有 adb (Android SDK Platform-Tools, macOS 可以 `brew install --cask android-platform-tools`), 在 PATH 里. adb server 没在运行时 adbx 会自己 `adb start-server`.
 - 手机是 Android 14 (API 34) 及以上, 打开了 USB 调试并授权这台电脑. 小米系还要打开 "USB 调试(安全设置)" (见 "设备前提").
 - 只在 macOS arm64 上实际用过. Linux, Windows 和 Intel Mac 的包能编出来, 没有实测.
 
@@ -19,7 +19,16 @@ gh release download --repo zechuan-start/adbx --pattern 'adbx-darwin-arm64.tar.g
 tar -xzf adbx-darwin-arm64.tar.gz    # 得到 adbx, 放进 PATH 里的目录
 ```
 
-公开后也可以直接 `curl -LO https://github.com/zechuan-start/adbx/releases/latest/download/adbx-darwin-arm64.tar.gz`. 从源码构建见 "构建".
+公开后也可以直接 `curl -LO https://github.com/zechuan-start/adbx/releases/latest/download/adbx-darwin-arm64.tar.gz`, 或者用 Homebrew (macOS, Linux, 装最新版):
+
+```
+brew tap zechuan-start/adbx https://github.com/zechuan-start/adbx
+brew install zechuan-start/adbx/adbx
+```
+
+从源码构建见 "构建".
+
+给 AI agent 的使用说明是 [skills/adbx/SKILL.md](skills/adbx/SKILL.md) (英文, 命令, 输出格式, 错误码怎么处理, adbx 不做的事用哪条 adb 命令). Claude Code 里复制到 `~/.claude/skills/adbx/` (所有项目) 或项目的 `.claude/skills/adbx/` 就会按需加载; 其他 agent 把这份文件放进它的说明 (比如 `AGENTS.md` 引用) 即可.
 
 上手:
 
@@ -128,8 +137,13 @@ adbx version      # 版本号和内嵌 dex 的 sha256, 报问题时附上
 |---|---|
 | `adbx open [--idle 10m]` | 按需推送 dex, 启动 server (已是同版本则复用并更新空闲时间), 等 `hello` 成功 |
 | `adbx snapshot [--full]` | 精简文字控件树, 每个节点带 `@ref` (被挡住的除外); `--full` 不截断长文字 |
-| `adbx tap [--long] 目标` / `adbx tap [--long] X Y` | 往控件可见区域或给定坐标注入触摸, `--long` 为长按, 等界面稳定, 返回差异 |
-| `adbx scroll [目标] up\|down\|left\|right [--until 选择器]` | 在控件可见区域内 (不给目标时焦点窗口的可见区域) 注入一次滑动, 等界面稳定, 返回差异. `--until` 反复滑到选择器出现 (见 "滚动到目标") |
+| `adbx tap [--long \| --hold 时长] 目标` / `adbx tap ... X Y` | 往控件可见区域或给定坐标注入触摸, `--long` 按住 1 秒, `--hold` 按住给定时长 (最长 10 s), 等界面稳定, 返回差异 |
+| `adbx scroll [目标] up\|down\|left\|right [--until 选择器 \| --to-end]` | 在控件可见区域内 (不给目标时焦点窗口的可见区域) 注入一次滑动, 等界面稳定, 返回差异. `--until` 反复滑到选择器出现, `--to-end` 反复滑到内容不再移动 (见 "滚动到目标") |
+| `adbx swipe X1 Y1 X2 Y2 [--duration 300ms] [--hold 0s]` | 一根手指从一个坐标滑到另一个坐标 (见 "手势") |
+| `adbx drag 起点 终点 [--hold 1s] [--duration 1s]` | 按住起点元素, 再拖到终点元素上松手, 两头都是目标 (见 "手势") |
+| `adbx pinch [目标] in\|out` | 双指缩放, `out` 两指分开 (放大), `in` 合拢 (缩小) (见 "手势") |
+| `adbx keyboard [hide]` | 输出键盘是否弹出; `hide` 收起键盘, 没弹出时不按任何键 (见 "键盘") |
+| `adbx screenshot [--refs] 文件` | 截图存成 `.png` 或 `.jpg`; `--refs` 在图上标出 ref 并输出快照 (见 "截图") |
 | `adbx fill 目标 文本` | 用 `ACTION_SET_TEXT` 替换输入框全部文字, 支持中文; `fill 目标 ""` 清空. 等界面稳定, 返回差异 |
 | `adbx wait [--gone] [--timeout 10s] 选择器` | 等选择器出现 (`--gone`: 消失), 再等界面稳定, 返回差异 (见 "等待") |
 | `adbx key back\|enter\|home` | 注入按键, 等界面稳定, 返回差异 |
@@ -145,8 +159,9 @@ adbx version      # 版本号和内嵌 dex 的 sha256, 报问题时附上
   - `snapshot -i` 之类的多种快照格式.
   - `fill --stdin`: agent 一般直接传参数.
   - 启动应用: 直接用 `adb shell am start` 或 `adb shell monkey -p <包名> 1`.
-  - 截图: 直接用 `adb exec-out screencap -p`.
-  - 组合选择器 (同时按类名和文字), 按序号选第几个, 坐标滑动和多指手势.
+  - 录屏: 直接用 `adb shell screenrecord`.
+  - 组合选择器 (同时按类名和文字), 按序号选第几个, 三指及以上的手势.
+  - 应用管理 (启动, 停止, 安装), 设备设置 (旋转, 音量, 权限), 日志: 都是一行 adb 命令, 写在 [skills/adbx/SKILL.md](skills/adbx/SKILL.md) 的 "Not in adbx" 里.
   - iOS, 录制回放.
 
 ### doctor
@@ -260,7 +275,7 @@ adbx version      # 版本号和内嵌 dex 的 sha256, 报问题时附上
 ### 动作和等待
 
 - `tap @ref` 和 `tap X Y` 走同一条路: 往坐标注入触摸 (按下 50 ms 后抬起). 不用 `ACTION_CLICK`, 它在自定义控件上经常不生效. `tap X Y` 在屏幕外报 `bad_request`.
-- `tap --long` 同一条路, 按住 1 秒再抬起. 写死, 不读系统设置: 读设置要 Context, 1 秒已经超过默认阈值 (400 ms) 和无障碍里的 "中" 档. 用户把长按延迟设成 "长" (1.5 秒) 时会失效.
+- `tap --long` 同一条路, 按住 1 秒再抬起. 不读系统设置: 读设置要 Context, 1 秒已经超过默认阈值 (400 ms) 和无障碍里的 "中" 档. 用户把长按延迟设成 "长" (1.5 秒) 时用 `--hold 2s`. `--hold` 范围 1 ms 到 10 s, 短于系统长按阈值就是普通点击. 1 秒的默认值只在 Go 里, 协议里一律是 `hold_ms`.
 - `scroll` 也是注入滑动, 不用 `ACTION_SCROLL_*` 动作, 理由同 tap. 不给目标时用焦点窗口的可见区域 (不是整个屏幕, 免得从键盘或导航栏上起手). `up` 表示看上面的内容 (手指往下拖), `down` 相反; `left` 表示看左边的内容 (手指往右拖), `right` 相反. 横向滑动的起点离区域边缘 1/6 宽度 (全屏时 180 px), 避开系统的边缘返回手势.
 - 滑动: 300 ms 内分 10 步移动, 到终点后停 100 ms 再抬起, 抬起时没有速度, 不触发惯性滚动. 这样每次滚动的距离可预期 (纵向约半个可见区域, 横向约 2/3), 前后两屏有重叠, 不会跳过列表项.
 - 触摸事件用手指工具类型 (`TOOL_TYPE_FINGER`), 来源 `SOURCE_TOUCHSCREEN`, 每个事件都同步注入 (`injectInputEvent(event, true)`).
@@ -274,7 +289,27 @@ adbx version      # 版本号和内嵌 dex 的 sha256, 报问题时附上
   - 执行前检查: ref 确认 (见 "ref", 包括窗口检查); 控件禁用报 `disabled`; 不可编辑 (`isEditable`) 或没声明 `ACTION_SET_TEXT` 报 `not_editable`. 不要求可见: `ACTION_SET_TEXT` 不靠触摸, 输入框被键盘挡住或滚出屏幕也能填.
   - `performAction(ACTION_SET_TEXT)` 返回 false 报 `set_text_failed`. 它等应用回复超时也返回 false, 文字可能已经设上, 所以 `dispatched` 为 true.
   - 返回 true 也不代表输入框里就是请求的文字: 输入框可能限制长度, 过滤字符或自动格式化 (`setText` 会走 `InputFilter`, 对照 `TextView` 源码确认). 读回用的是这次返回的那棵稳定的树 (按控件身份找到输入框), 和 agent 看到的是同一时刻; 和请求不一致时输出一行 `text differs: "<实际内容>"`. 输入框不在这棵树里 (滚出屏幕, 页面已经切走) 时读不回来, 输出一行 `text not verified: field is no longer on screen`. 密码框读不了, 不比对. 不自动重填.
-- tap, scroll, fill, key 都在动作完整结束后开始等界面稳定 (见下一节), 再返回结果.
+- tap, scroll, fill, key, swipe, drag, pinch, `keyboard hide` 都在动作完整结束后开始等界面稳定 (见下一节), 再返回结果.
+
+### 手势
+
+- `swipe X1 Y1 X2 Y2`: 按下, 按住 `--hold` (默认 0), 在 `--duration` (默认 300 ms, 最长 10 s) 内匀速移动 (每 30 ms 一个移动事件), 到终点停 100 ms 再抬起. 和 `scroll` 一样不带惯性, 想要惯性就把 `--duration` 设短 (比如 50ms), 但停顿仍会消掉大部分速度. 两个坐标都要在屏幕内, 否则 `bad_request`.
+- `drag 起点 终点`: 和 `swipe` 同一个协议命令, 两头是目标 (`@ref` 或选择器), 按 "动作: 点在哪里" 的规则各取一个点 (可见区域中心). 两头都在注入前确认, 任何一头失败都不注入. 默认先按住 1 秒 (列表拖动排序, 桌面图标都要先长按才进入拖动), 再用 1 秒移过去 (慢一点, 列表才来得及跟着换位), 停 100 ms 让目标识别到放下的位置. `--hold 0s` 就是两个元素之间的普通滑动, 比如拖滑块.
+- 拖动过程中界面在变 (列表换位, 自动滚动), 终点是按下前算好的位置, 不会跟着移动.
+- `pinch [目标] in|out`: 在目标的可见区域 (不给目标时焦点窗口的可见区域) 里取面积最大的矩形, 两根手指在它的中心水平线上, 离中心从短边的 1/10 移到 2/5 (`out`, 放大) 或反过来 (`in`, 缩小), 500 ms. 短边不到 200 px 报 `not_visible`. 事件顺序: 第一指 `ACTION_DOWN`, 第二指 `ACTION_POINTER_DOWN`, 双指 `ACTION_MOVE`, 第二指 `ACTION_POINTER_UP`, 第一指 `ACTION_UP`; 中途失败补发 `ACTION_CANCEL`.
+
+### 键盘
+
+- `keyboard`: 看当前有没有输入法窗口 (`AccessibilityWindowInfo.TYPE_INPUT_METHOD`), 输出 `keyboard shown` 或 `keyboard hidden`. 不读控件树, 不改差异基准.
+- `keyboard hide`: 有输入法窗口时注入一次返回键 (键盘弹出时返回键先收键盘, 不退页面), 再等界面稳定; 稳定的树里还有键盘报 `keyboard_shown`. 没有键盘时不注入任何事件, 只等稳定后返回差异 (一般是 `no UI change`). 这是和 `key back` 的区别: 键盘已经收起时 `key back` 会退回上一页.
+- 查键盘和按返回键之间键盘自己收起了 (很少见), 返回键就会退页面, 结果会是 `page changed`.
+
+### 截图
+
+- `screenshot 文件`: 用 `UiAutomation.takeScreenshot()` 截整个屏幕, 按扩展名编码成 PNG 或 JPEG (质量 85), base64 放在响应里, 由 Go 写到电脑上的文件. 手机上不写文件. 不读控件树, 不改 ref 和差异基准.
+- `--refs`: 先按 snapshot 的规则等稳定, 分配 ref 并交付这棵树 (和 snapshot 一样成为差异基准), 再截图, 在每个有 ref 的元素上画框, 左上角写 ref (不带 `@`). 输出先一行 `screenshot 文件 (宽x高 格式)`, 再是完整快照, 图和文字里的 ref 是同一套. 嵌套元素的标签都在左上角, 会叠在一起.
+- 用途: 控件树里看不到的东西 (自己画的控件, 游戏, 没有描述的图标, 见 "动作: 点在哪里" 里底部导航栏的例子), 看图后用坐标 `tap X Y`.
+- 设了 `FLAG_SECURE` 的页面 (支付, 部分银行 App) 截出来是黑的, 这是系统限制.
 
 ### 等待
 
@@ -436,11 +471,18 @@ Go 这边产生的错误码 (和 server 的错误码同一套格式, 见 "协议
 {"cmd":"snapshot"}
 {"cmd":"tap","ref":"kqm3"}
 {"cmd":"tap","x":540,"y":1200}
-{"cmd":"tap","ref":"kqm3","long":true}
+{"cmd":"tap","ref":"kqm3","hold_ms":1000}
+{"cmd":"swipe","from":{"x":540,"y":2000},"to":{"x":540,"y":600},"hold_ms":0,"duration_ms":300}
+{"cmd":"swipe","from":{"ref":"kqm8"},"to":{"sel":{"text":"置顶"}},"hold_ms":1000,"duration_ms":1000}
+{"cmd":"pinch","sel":{"id":"map"},"dir":"out"}
+{"cmd":"keyboard"}
+{"cmd":"hide_keyboard"}
+{"cmd":"screenshot","format":"png","refs":true}
 {"cmd":"tap","sel":{"text":"登录"}}
 {"cmd":"scroll","ref":"kqm6","dir":"down"}
 {"cmd":"scroll","dir":"up"}
 {"cmd":"scroll","sel":{"id":"rv_list"},"dir":"down","until":{"text_contains":"张三"}}
+{"cmd":"scroll","dir":"down","to_end":true}
 {"cmd":"fill","ref":"kqm1","text":"你好"}
 {"cmd":"fill","sel":{"text":"请输入手机号"},"text":"13800000000"}
 {"cmd":"wait","sel":{"text":"提交成功"},"timeout_ms":10000}
@@ -455,6 +497,7 @@ Go 这边产生的错误码 (和 server 的错误码同一套格式, 见 "协议
 
 - 目标: `ref` 或 `sel` 二选一 (`tap` 还可以是 `x` 和 `y`). 选择器对象只能有一个键: `text`, `text_contains` 或 `id`, 值是非空字符串.
 - `wait` 的 `timeout_ms` 必填, 1 到 20000. 默认值 10 s 由 Go 填.
+- `tap` 的 `hold_ms` 可选, 1 到 10000, 不给是普通点击 (50 ms). `swipe` 的 `from` 和 `to` 各是一个对象, 写 `ref`, `sel` 或 `x` 和 `y`; `hold_ms` (0 到 10000) 和 `duration_ms` (1 到 10000) 必填, 默认值由 Go 填. `scroll` 的 `until` 和 `to_end` 只能给一个. `screenshot` 的 `format` 必填, `png` 或 `jpeg`.
 
 响应:
 
@@ -472,6 +515,13 @@ tap, scroll, fill, key, wait:
 fill 读回不一致时多一个 "fill_actual":"...", 读不回来时多一个 "fill_unverified":true
 wait (没有 gone) 和 scroll --until 多一个 "matches":[{...}], 是返回的这棵树里匹配的节点
 
+keyboard:
+{"ok":true,"keyboard":"shown"}
+
+screenshot (不带 refs):
+{"ok":true,"image":"<base64>","width":1220,"height":2712}
+带 refs 时再加 snapshot 的全部字段 (stable, toasts, windows)
+
 shutdown:
 {"ok":true}
 
@@ -481,7 +531,7 @@ shutdown:
 
 - `view`: `diff` 时给 `changes`, `full` 和 `page_changed` 时给 `windows`. `changes` 为空数组就是 `no UI change`.
 - `changes` 每项: `op` (`add`, `remove`, `change`), `window` (窗口 id), `node` (`remove` 时是消失前的内容). server 已按界面从上到下排好.
-- `dispatched` 只在动作请求 (tap, scroll, fill, key) 被接收后失败时出现, 含义见 "并发和手动操作". `wait` 不是动作, 没有这个字段.
+- `dispatched` 只在动作请求 (tap, scroll, fill, key, swipe, pinch, hide_keyboard) 被接收后失败时出现, 含义见 "并发和手动操作". `wait` 不是动作, 没有这个字段.
 - toast: `{"text":"提交成功","pkg":"com.example.app","ago_ms":1200}`, 没有可读文字时 `text` 为空字符串.
 - 窗口: `{"id":1,"type":"app","title":"...","pkg":"...","partial":false,"nodes":[...]}`. `type`: `app`, `system`, `ime` (键盘, `nodes` 为空), `other` (无障碍浮层, 分屏分隔条等).
 - 节点: `ref` (没被挡住时才有), `depth`, `cls`, `text` (完整, 合并后的文字也放这里, 密码框不给), `desc`, `rid` (资源 id 短名), `flags` (字符串数组, 如 `"checked"`, `"scroll:up,down"`). 空的 `text`, `desc`, `rid`, `flags` 省略.
@@ -490,7 +540,7 @@ server 错误码 (message 用英文):
 
 | code | 含义 |
 |---|---|
-| `bad_request` | JSON 不合法, 缺字段 (包括没有 `cmd`), 或字段类型不对 (比如 `long` 不是布尔值) |
+| `bad_request` | JSON 不合法, 缺字段 (包括没有 `cmd`), 或字段类型不对 (比如 `hold_ms` 不是整数) |
 | `unknown_cmd` | 不认识的 cmd |
 | `busy` | 正在处理别的请求, 这条没被接收, 没执行 |
 | `stale_ref` | ref 不在上一次交付的树里, 前缀不是本进程的, 或控件已不在界面上 |
@@ -504,7 +554,10 @@ server 错误码 (message 用英文):
 | `not_found` | 选择器在屏幕上找不到; `scroll --until` 滑到上限或到头还没找到 |
 | `ambiguous` | 动作的选择器匹配到不止一个控件 |
 | `wait_timeout` | `wait` 到时间条件还没成立 |
-| `page_changed` | `scroll --until` 滑动后 (或下一次滑动前) 焦点窗口换了, 已停止 |
+| `page_changed` | `scroll --until` / `--to-end` 滑动后 (或下一次滑动前) 焦点窗口换了, 已停止 |
+| `scroll_limit` | `scroll --to-end` 滑了 10 次或 20 s 内容还在动, 再执行一次接着滑 |
+| `keyboard_shown` | `keyboard hide` 之后稳定的屏幕上还有键盘 |
+| `screenshot_failed` | `takeScreenshot` 返回 null 或编码失败 |
 | `version_mismatch` | 请求没带 sha256 或和 server 的不一样, 没执行; 重新 `open` |
 | `set_text_failed` | `ACTION_SET_TEXT` 返回 false |
 | `inject_failed` | `injectInputEvent` 返回 false (事件可能已送到) |
@@ -524,6 +577,10 @@ format_test.go       格式, 参数解析, 输出写失败的单元测试
 client_test.go       响应结构检查, ADB_SERVER_SOCKET 解析的单元测试
 adb_test.go          adb server 自动启动 (用假的 adb 脚本) 的单元测试
 doctor_test.go       doctor 的版本和注入检查的单元测试
+skills/adbx/SKILL.md 给 AI agent 的使用说明 (英文)
+CHANGELOG.md         各版本的改动, 也是 GitHub Release 的说明
+Formula/adbx.rb      Homebrew formula, 由 scripts/formula.sh 生成, 发版时自动更新
+LICENSE              MIT
 server/src/adbx/     手机端 Java 源码
   Main.java          入口: 主 Looper, HandlerThread, 连接 UiAutomation, 配置窗口读取
   Hidden.java        隐藏 API 的反射, 只在这一个类里
@@ -537,8 +594,13 @@ server/src/adbx/     手机端 Java 源码
   Diff.java          节点差异
   Input.java         注入触摸和按键
   Toasts.java        toast 事件队列
+  Shots.java         截图, 画 ref, 编码
 scripts/build.sh     生成 dex, go vet, go test, 编出 build/adbx; 可选安装和打发布包
-.github/workflows/release.yml   推 v* tag 时用 build.sh 打包并发 GitHub Release
+scripts/release-notes.sh   从 CHANGELOG.md 取一个版本的说明, 加上安装说明
+scripts/formula.sh   按发布包的 checksums.txt 生成 Homebrew formula
+.github/workflows/test.yml      每次 push main 和 PR: gofmt 检查, 再跑 build.sh (vet, test, build)
+.github/workflows/release.yml   推 v* tag 时打包, 发 GitHub Release, 更新 Formula
+.github/ISSUE_TEMPLATE/         问题反馈模板, 要求附 adbx version 和 adbx doctor 的输出
 build/               构建产物 (gitignore), go:embed 从这里取 dex
 ```
 
@@ -564,7 +626,17 @@ scripts/build.sh --release            # 再打 5 个平台的发布包到 build/
 
 android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑别的版本.
 
-发版: 推一个 `v*` tag (比如 `git tag v0.1.0 && git push origin v0.1.0`), `.github/workflows/release.yml` 在 ubuntu-24.04 上装 Go (版本取 go.mod), Temurin JDK 17, 用 sdkmanager 补齐 android-35 和 build-tools 36.1.0 (runner 镜像本来就有, 这一步防止镜像以后去掉), 跑 `ADBX_VERSION=<tag> scripts/build.sh --release`, 再 `gh release create` 把 `build/release/*` 发到这个 tag 的 Release, 说明自动生成.
+发版:
+
+1. 把 [CHANGELOG.md](CHANGELOG.md) 里 "未发布" 一节的标题改成 `## v0.2.0 - 日期`, 写清楚新增和改动, 提交.
+2. 推一个 `v*` tag (比如 `git tag -a v0.2.0 -m v0.2.0 && git push origin v0.2.0`).
+3. `.github/workflows/release.yml` 在 ubuntu-24.04 上:
+   - 先跑 `scripts/release-notes.sh <tag>` 取这个版本的说明, CHANGELOG 里没有这一节就直接失败, 不会发出没有说明的版本. 说明后面自动加上各平台的下载链接, Homebrew 和使用前提. 不用 GitHub 自动生成的说明 (只有一行 "Full Changelog" 链接, 看不出改了什么).
+   - 装 Go (版本取 go.mod), Temurin JDK 17, 用 sdkmanager 补齐 android-35 和 build-tools 36.1.0 (runner 镜像本来就有, 这一步防止镜像以后去掉), 跑 `ADBX_VERSION=<tag> scripts/build.sh --release`.
+   - `gh release create` 把 `build/release/*` 发到这个 tag 的 Release, 说明用上面那份.
+   - 用 `scripts/formula.sh` 按新的 `checksums.txt` 重写 `Formula/adbx.rb`, 以 `github-actions[bot]` 的身份提交并推到 main. Homebrew 的 tap 就是这个仓库本身, 不另建 `homebrew-*` 仓库; 代价是 `brew tap` 要写完整地址.
+
+`.github/workflows/test.yml` 在每次 push main 和每个 PR 上跑 `gofmt -l` 检查和 `scripts/build.sh` (编 dex, vet, test, build), 和本机构建是同一个脚本.
 
 刚 clone 下来没跑过脚本时, `build/adbx-server.dex` 不存在, `go build` 会因为 `go:embed` 找不到文件而失败, 这是预期的.
 
@@ -591,7 +663,6 @@ android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑
 ## 待定
 
 - 等待的参数 (500 ms 不变, 最长 5 s, 采样间隔 200 ms) 目前在设置类页面上够用, 遇到网络页面, 动画多的页面再调.
-- 长按时长写死 1 秒, 见 "动作和等待".
 
 ## 首次真机验证
 

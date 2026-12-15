@@ -58,6 +58,10 @@ func TestExpectFor(t *testing.T) {
 		{map[string]any{"cmd": "scroll", "dir": "down", "until": map[string]string{"text": "a"}}, expect{acts: true, matches: true}},
 		{map[string]any{"cmd": "wait", "sel": map[string]string{"text": "a"}}, expect{matches: true}},
 		{map[string]any{"cmd": "wait", "sel": map[string]string{"text": "a"}, "gone": true}, expect{}},
+		{map[string]any{"cmd": "scroll", "dir": "down", "to_end": true}, expect{acts: true}},
+		{map[string]any{"cmd": "swipe"}, expect{acts: true}},
+		{map[string]any{"cmd": "pinch", "dir": "in"}, expect{acts: true}},
+		{map[string]any{"cmd": "hide_keyboard"}, expect{acts: true}},
 	}
 	for _, c := range cases {
 		if got := expectFor(c.req); got != c.want {

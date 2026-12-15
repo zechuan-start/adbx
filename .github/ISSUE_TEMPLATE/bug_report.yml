@@ -1,0 +1,34 @@
+name: Bug report / 问题反馈
+description: adbx did something wrong or failed on a device / adbx 出错或在某台设备上用不了
+body:
+  - type: textarea
+    id: version
+    attributes:
+      label: adbx version
+      description: Output of `adbx version` / `adbx version` 的输出
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: adbx doctor
+      description: Output of `adbx doctor` with the device connected / 连着设备时 `adbx doctor` 的输出
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device / 设备
+      description: Brand, model, system version (e.g. Xiaomi 2312DRAABC, HyperOS 3.0.9) / 品牌, 型号, 系统版本
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened / 发生了什么
+      description: The commands you ran and their full output, and what you expected instead. Remove anything private from snapshots. / 运行的命令和完整输出, 以及期望的结果. 快照里的隐私内容请先删掉.
+      render: text
+    validations:
+      required: true

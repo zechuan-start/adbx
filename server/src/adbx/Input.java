@@ -12,11 +12,11 @@ import android.view.MotionEvent;
 /** Injects touches and keys for one action and tracks whether anything reached the system. */
 final class Input {
     static final long TAP_MS = 50;
-    /** Above the default long-press timeout (400 ms) and the "medium" accessibility setting. */
-    static final long LONG_PRESS_MS = 1000;
-    private static final long SWIPE_MS = 300;
-    private static final int SWIPE_STEPS = 10;
-    /** Rest at the end point so the release carries no fling velocity. */
+    /** A scroll swipe; scroll's distances were tuned with it (see Commands.swipe). */
+    static final long SCROLL_MS = 300;
+    /** One move event per step: 300 ms moves in 10 steps. */
+    private static final long STEP_MS = 30;
+    /** Rest at the end point so the release carries no fling velocity, and a drag can drop. */
     private static final long SWIPE_REST_MS = 100;
 
     private final UiAutomation automation;
@@ -43,16 +43,22 @@ final class Input {
         }
     }
 
-    void swipe(int fromX, int fromY, int toX, int toY) throws AdbxError {
+    /**
+     * One finger from one point to another: press, hold for {@code holdMs} (a drag needs the
+     * long press first), move over {@code durationMs}, rest, release.
+     */
+    void swipe(int fromX, int fromY, int toX, int toY, long holdMs, long durationMs) throws AdbxError {
         long down = SystemClock.uptimeMillis();
         send(touch(down, down, MotionEvent.ACTION_DOWN, fromX, fromY));
         int x = fromX;
         int y = fromY;
         try {
-            for (int i = 1; i <= SWIPE_STEPS; i++) {
-                SystemClock.sleep(SWIPE_MS / SWIPE_STEPS);
-                x = fromX + (toX - fromX) * i / SWIPE_STEPS;
-                y = fromY + (toY - fromY) * i / SWIPE_STEPS;
+            SystemClock.sleep(holdMs);
+            int steps = steps(durationMs);
+            for (int i = 1; i <= steps; i++) {
+                SystemClock.sleep(durationMs / steps);
+                x = fromX + (toX - fromX) * i / steps;
+                y = fromY + (toY - fromY) * i / steps;
                 send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x, y));
             }
             SystemClock.sleep(SWIPE_REST_MS);
@@ -62,6 +68,43 @@ final class Input {
             cancel(down, x, y);
             throw e;
         }
+    }
+
+    /**
+     * Two fingers on a horizontal line through (cx, cy), each moving from {@code fromR} to
+     * {@code toR} pixels off the center: apart zooms in, together zooms out.
+     */
+    void pinch(int cx, int cy, int fromR, int toR, long durationMs) throws AdbxError {
+        long down = SystemClock.uptimeMillis();
+        int r = fromR;
+        send(touch(down, down, MotionEvent.ACTION_DOWN, cx - r, cy));
+        int[] both = {cx - r, cy, cx + r, cy};
+        try {
+            send(touch(down, SystemClock.uptimeMillis(), pointerAction(MotionEvent.ACTION_POINTER_DOWN), both));
+            int steps = steps(durationMs);
+            for (int i = 1; i <= steps; i++) {
+                SystemClock.sleep(durationMs / steps);
+                r = fromR + (toR - fromR) * i / steps;
+                both = new int[] {cx - r, cy, cx + r, cy};
+                send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, both));
+            }
+            SystemClock.sleep(SWIPE_REST_MS);
+            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, both));
+            send(touch(down, SystemClock.uptimeMillis(), pointerAction(MotionEvent.ACTION_POINTER_UP), both));
+            send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, cx - r, cy));
+        } catch (AdbxError | RuntimeException e) {
+            cancel(down, both);
+            throw e;
+        }
+    }
+
+    private static int steps(long durationMs) {
+        return (int) Math.max(1, durationMs / STEP_MS);
+    }
+
+    /** The second pointer (index 1) going down or up. */
+    private static int pointerAction(int action) {
+        return action | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
     }
 
     void key(int keyCode) throws AdbxError {
@@ -97,9 +140,9 @@ final class Input {
     }
 
     /** Best effort after a failure mid-gesture; the original failure is what gets reported. */
-    private void cancel(long down, int x, int y) {
+    private void cancel(long down, int... xy) {
         try {
-            MotionEvent event = touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, x, y);
+            MotionEvent event = touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, xy);
             if (!automation.injectInputEvent(event, true)) {
                 Log.w(Main.TAG, "touch cancel returned false");
             }
@@ -108,17 +151,22 @@ final class Input {
         }
     }
 
-    private static MotionEvent touch(long downTime, long eventTime, int action, int x, int y) {
-        MotionEvent.PointerProperties props = new MotionEvent.PointerProperties();
-        props.id = 0;
-        props.toolType = MotionEvent.TOOL_TYPE_FINGER;
-        MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
-        coords.x = x;
-        coords.y = y;
-        coords.pressure = 1f;
-        coords.size = 1f;
-        return MotionEvent.obtain(downTime, eventTime, action, 1,
-                new MotionEvent.PointerProperties[] {props}, new MotionEvent.PointerCoords[] {coords},
+    /** A touch event with one pointer per (x, y) pair, pointer ids 0, 1, ... */
+    private static MotionEvent touch(long downTime, long eventTime, int action, int... xy) {
+        int count = xy.length / 2;
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
+        for (int i = 0; i < count; i++) {
+            props[i] = new MotionEvent.PointerProperties();
+            props[i].id = i;
+            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = xy[2 * i];
+            coords[i].y = xy[2 * i + 1];
+            coords[i].pressure = 1f;
+            coords[i].size = 1f;
+        }
+        return MotionEvent.obtain(downTime, eventTime, action, count, props, coords,
                 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
     }
 

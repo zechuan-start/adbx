@@ -103,6 +103,11 @@ func TestParseArgs(t *testing.T) {
 		{"wait", "--timeout", "0s", "text=a"}, {"wait", "--gone=1", "text=a"},
 		{"key", "menu"}, {"open", "--idle", "1.5s"}, {"open", "--idle", "2147483648s"},
 		{"snapshot", "--json"}, {"nope"},
+		{"tap", "--long", "--hold", "1s", "@a1"}, {"tap", "--hold", "0s", "@a1"}, {"tap", "--hold", "11s", "@a1"},
+		{"scroll", "down", "--to-end", "--until", "text=a"}, {"swipe", "1", "2", "3"}, {"swipe", "1", "2", "3", "-4"},
+		{"swipe", "1", "2", "3", "4", "--duration", "0s"}, {"drag", "@a1"}, {"drag", "@a1", "5"},
+		{"pinch"}, {"pinch", "@a1", "wide"}, {"pinch", "@a1", "in", "out"}, {"keyboard", "show"},
+		{"keyboard", "hide", "now"}, {"screenshot"}, {"screenshot", "a.gif"}, {"screenshot", "a.png", "b.png"},
 	}
 	for _, args := range bad {
 		if _, err := parse(args[0], args[1:]); err == nil {
@@ -116,6 +121,7 @@ func TestParseArgs(t *testing.T) {
 		{"fill", "@a1", ""}, {"fill", "@a1", "--long"}, {"fill", "text=请输入手机号", "138"},
 		{"wait", "text=提交成功"}, {"wait", "--gone", "--timeout", "20s", "text~=加载"},
 		{"open", "--idle=0"}, {"snapshot", "--full"},
+		{"keyboard"}, {"keyboard", "hide"}, {"screenshot", "a.PNG"}, {"screenshot", "--refs", "shots/a.jpeg"},
 	}
 	for _, args := range good {
 		if _, err := parse(args[0], args[1:]); err != nil {
@@ -166,8 +172,40 @@ func TestWaitRequest(t *testing.T) {
 	}
 }
 
+func TestGestureRequests(t *testing.T) {
+	cases := []struct {
+		build func([]string) (map[string]any, error)
+		args  []string
+		want  string
+	}{
+		{tapRequest, []string{"@a1"}, `map[cmd:tap ref:a1]`},
+		{tapRequest, []string{"--long", "@a1"}, `map[cmd:tap hold_ms:1000 ref:a1]`},
+		{tapRequest, []string{"--hold=800ms", "10", "20"}, `map[cmd:tap hold_ms:800 x:10 y:20]`},
+		{scrollRequest, []string{"id=list", "down", "--to-end"}, `map[cmd:scroll dir:down sel:map[id:list] to_end:true]`},
+		{swipeRequest, []string{"100", "2000", "100", "500"},
+			`map[cmd:swipe duration_ms:300 from:map[x:100 y:2000] hold_ms:0 to:map[x:100 y:500]]`},
+		{swipeRequest, []string{"--hold", "1s", "1", "2", "3", "4", "--duration=2s"},
+			`map[cmd:swipe duration_ms:2000 from:map[x:1 y:2] hold_ms:1000 to:map[x:3 y:4]]`},
+		{dragRequest, []string{"@a1", "text=目标"},
+			`map[cmd:swipe duration_ms:1000 from:map[ref:a1] hold_ms:1000 to:map[sel:map[text:目标]]]`},
+		{dragRequest, []string{"--hold", "0s", "id=a", "@b2"},
+			`map[cmd:swipe duration_ms:1000 from:map[sel:map[id:a]] hold_ms:0 to:map[ref:b2]]`},
+		{pinchRequest, []string{"out"}, `map[cmd:pinch dir:out]`},
+		{pinchRequest, []string{"id=map", "in"}, `map[cmd:pinch dir:in sel:map[id:map]]`},
+	}
+	for _, c := range cases {
+		req, err := c.build(c.args)
+		if err != nil {
+			t.Fatalf("%q: %v", c.args, err)
+		}
+		if got := fmt.Sprint(req); got != c.want {
+			t.Errorf("%q = %s, want %s", c.args, got, c.want)
+		}
+	}
+}
+
 func TestEmptySerialIsRejected(t *testing.T) {
-	_, err := dispatch([]string{"-s", "", "snapshot"})
+	err := dispatch([]string{"-s", "", "snapshot"})
 	var ue *usageError
 	if !errors.As(err, &ue) {
 		t.Fatalf(`-s "" gave %v, want a usage error`, err)

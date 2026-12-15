@@ -33,6 +33,9 @@ final class Commands {
     /** scroll --until stops after this many swipes or this much time, whichever comes first. */
     private static final int UNTIL_MAX_SWIPES = 10;
     private static final long UNTIL_BUDGET_MS = 20_000;
+    /** Longest press or gesture: hold plus move plus the stable wait stay inside the client's 30 s. */
+    private static final int MAX_GESTURE_MS = 10_000;
+    private static final long PINCH_MS = 500;
 
     /**
      * A response, and what to record once the client has it: the delivered tree (the ref and diff
@@ -117,7 +120,8 @@ final class Commands {
             return new Reply(error("bad_request", "missing string field cmd", null), null);
         }
         String cmd = (String) cmdValue;
-        boolean action = cmd.equals("tap") || cmd.equals("scroll") || cmd.equals("fill") || cmd.equals("key");
+        boolean action = cmd.equals("tap") || cmd.equals("scroll") || cmd.equals("fill") || cmd.equals("key")
+                || cmd.equals("swipe") || cmd.equals("pinch") || cmd.equals("hide_keyboard");
         input = new Input(automation);
         textSet = false;
         try {
@@ -143,8 +147,18 @@ final class Commands {
                     return fill(req);
                 case "key":
                     return key(req);
+                case "swipe":
+                    return swipe(req);
+                case "pinch":
+                    return pinch(req);
+                case "keyboard":
+                    return keyboard();
+                case "hide_keyboard":
+                    return hideKeyboard();
                 case "wait":
                     return waitFor(req);
+                case "screenshot":
+                    return screenshot(req);
                 default:
                     return new Reply(error("unknown_cmd", "unknown cmd: " + cmd, null), null);
             }
@@ -210,23 +224,64 @@ final class Commands {
     }
 
     private Reply tap(JSONObject req) throws AdbxError, JSONException {
-        if (namesTarget(req) == (req.has("x") || req.has("y"))) {
-            throw new AdbxError("bad_request", "tap needs ref, sel, or x and y");
-        }
-        boolean longPress = boolField(req, "long");
-        Point point;
-        if (namesTarget(req)) {
-            point = tapPoint(target(req));
-        } else {
-            point = new Point(intField(req, "x"), intField(req, "y"));
-            Rect size = screen.size();
-            if (!size.contains(point.x, point.y)) {
-                throw new AdbxError("bad_request", "point " + point.x + "," + point.y + " is outside the "
-                        + size.width() + "x" + size.height() + " screen");
-            }
-        }
+        long hold = req.has("hold_ms") ? msField(req, "hold_ms", 1, MAX_GESTURE_MS) : Input.TAP_MS;
+        Point point = point(req, "tap");
         Tree base = refs.delivered();
-        input.tap(point.x, point.y, longPress ? Input.LONG_PRESS_MS : Input.TAP_MS);
+        input.tap(point.x, point.y, hold);
+        return finish(base, null, null);
+    }
+
+    /**
+     * One finger from one end to the other: a swipe, or with hold_ms a drag (press and hold, then
+     * move). Both ends are resolved and checked before anything is injected.
+     */
+    private Reply swipe(JSONObject req) throws AdbxError, JSONException {
+        Point from = point(objField(req, "from"), "from");
+        Point to = point(objField(req, "to"), "to");
+        long hold = msField(req, "hold_ms", 0, MAX_GESTURE_MS);
+        long duration = msField(req, "duration_ms", 1, MAX_GESTURE_MS);
+        Tree base = refs.delivered();
+        input.swipe(from.x, from.y, to.x, to.y, hold, duration);
+        return finish(base, null, null);
+    }
+
+    /** Where to touch: x and y on the screen, or the tap point of the element named by ref or sel. */
+    private Point point(JSONObject spec, String what) throws AdbxError {
+        if (namesTarget(spec) == (spec.has("x") || spec.has("y"))) {
+            throw new AdbxError("bad_request", what + " needs ref, sel, or x and y");
+        }
+        if (namesTarget(spec)) {
+            return tapPoint(target(spec));
+        }
+        Point point = new Point(intField(spec, "x"), intField(spec, "y"));
+        Rect size = screen.size();
+        if (!size.contains(point.x, point.y)) {
+            throw new AdbxError("bad_request", "point " + point.x + "," + point.y + " is outside the "
+                    + size.width() + "x" + size.height() + " screen");
+        }
+        return point;
+    }
+
+    /**
+     * Two fingers around the center of the target's visible area (or the focused window's):
+     * "out" spreads them from a tenth to two fifths of the shorter side (zoom in), "in" the reverse.
+     */
+    private Reply pinch(JSONObject req) throws AdbxError, JSONException {
+        String dir = stringField(req, "dir");
+        if (!dir.equals("in") && !dir.equals("out")) {
+            throw new AdbxError("bad_request", "dir must be in or out");
+        }
+        Rect area = largest(scrollRegion(namesTarget(req) ? target(req) : null));
+        int span = Math.min(area.width(), area.height());
+        if (span < MIN_SWIPE_SPAN) {
+            throw new AdbxError("not_visible", "visible area is " + area.width() + "x" + area.height()
+                    + "px, too small to pinch");
+        }
+        int near = span / 10;
+        int far = span * 2 / 5;
+        boolean out = dir.equals("out");
+        Tree base = refs.delivered();
+        input.pinch(area.centerX(), area.centerY(), out ? near : far, out ? far : near, PINCH_MS);
         return finish(base, null, null);
     }
 
@@ -236,9 +291,13 @@ final class Commands {
             throw new AdbxError("bad_request", "dir must be up, down, left or right");
         }
         Selector until = req.has("until") ? Selector.from(req, "until") : null;
+        boolean toEnd = boolField(req, "to_end");
+        if (until != null && toEnd) {
+            throw new AdbxError("bad_request", "give until or to_end, not both");
+        }
         Target container = namesTarget(req) ? target(req) : null;
         Tree base = refs.delivered();
-        if (until == null) {
+        if (until == null && !toEnd) {
             swipe(scrollRegion(container), dir);
             return finish(base, null, null);
         }
@@ -247,18 +306,23 @@ final class Commands {
 
     /**
      * Swipes until the selector matches, the content stops moving, the page changes, or the swipe
-     * or time limit is hit. Every check is made on a stable tree: right after a swipe the list may still bounce
-     * (MIUI overscroll), and a moving list never reads the same twice.
+     * or time limit is hit. Without a selector (to_end) the content stopping is the goal. Every
+     * check is made on a stable tree: right after a swipe the list may still bounce (MIUI
+     * overscroll), and a moving list never reads the same twice.
      */
     private Reply scrollUntil(Tree base, Target container, String dir, Selector until)
             throws AdbxError, JSONException {
         long deadline = SystemClock.uptimeMillis() + UNTIL_BUDGET_MS;
         Stable cur = current(waitStable());
         for (int swipes = 0; ; swipes++) {
-            if (!until.find(cur.tree).isEmpty()) {
+            if (until != null && !until.find(cur.tree).isEmpty()) {
                 return respond(base, cur, null, null, until);
             }
             if (swipes == UNTIL_MAX_SWIPES || SystemClock.uptimeMillis() >= deadline) {
+                if (until == null) {
+                    throw new AdbxError("scroll_limit", "the screen still changed after " + count(swipes, "swipe")
+                            + "; run the command again to keep scrolling");
+                }
                 throw new AdbxError("not_found", until + " not found after " + count(swipes, "swipe")
                         + "; run the command again to keep scrolling");
             }
@@ -278,6 +342,9 @@ final class Commands {
             }
             // An unstable read cannot show that nothing moved.
             if (cur.stable && after.stable && after.tree.sameAs(cur.tree) && after.tree.samePlaces(cur.tree)) {
+                if (until == null) {
+                    return respond(base, after, null, null, null);
+                }
                 throw new AdbxError("not_found", until + " not found: the screen did not change after "
                         + count(swipes + 1, "swipe") + " (the end of the content, or a view whose scrolling"
                         + " does not show in the accessibility tree)");
@@ -319,9 +386,9 @@ final class Commands {
         int from = next ? far : near;
         int to = next ? near : far;
         if (vertical) {
-            input.swipe(t.cross, from, t.cross, to);
+            input.swipe(t.cross, from, t.cross, to, 0, Input.SCROLL_MS);
         } else {
-            input.swipe(from, t.cross, to, t.cross);
+            input.swipe(from, t.cross, to, t.cross, 0, Input.SCROLL_MS);
         }
     }
 
@@ -372,6 +439,64 @@ final class Commands {
         return finish(base, null, null);
     }
 
+    private Reply keyboard() throws JSONException {
+        JSONObject json = new JSONObject();
+        json.put("ok", true);
+        json.put("keyboard", imeShown() ? "shown" : "hidden");
+        return new Reply(json, null);
+    }
+
+    /**
+     * Presses back only while a keyboard window is up: without one, back would leave the page.
+     * The keyboard must then be gone from the stable screen.
+     */
+    private Reply hideKeyboard() throws AdbxError, JSONException {
+        Tree base = refs.delivered();
+        if (imeShown()) {
+            input.key(KeyEvent.KEYCODE_BACK);
+        }
+        Stable s = waitStable();
+        for (Win w : s.tree.windows) {
+            if (w.isIme()) {
+                throw new AdbxError("keyboard_shown", "the keyboard is still shown"
+                        + (input.dispatched ? " after back" : "") + "; run snapshot");
+            }
+        }
+        return respond(base, s, null, null, null);
+    }
+
+    private boolean imeShown() {
+        for (Win w : screen.windows(screen.size())) {
+            if (w.isIme()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The screen as an image. With refs it is a snapshot as well: the stable tree gets refs, is
+     * delivered, and each ref is drawn on its element, so image and text name the same things.
+     */
+    private Reply screenshot(JSONObject req) throws AdbxError, JSONException {
+        String format = stringField(req, "format");
+        if (!format.equals("png") && !format.equals("jpeg")) {
+            throw new AdbxError("bad_request", "format must be png or jpeg");
+        }
+        if (!boolField(req, "refs")) {
+            JSONObject json = new JSONObject();
+            json.put("ok", true);
+            Shots.put(json, Shots.take(automation), format);
+            return new Reply(json, null);
+        }
+        Stable s = current(waitStable());
+        refs.assign(s.tree);
+        JSONObject json = ok(s.stable);
+        json.put("windows", s.tree.toJson());
+        Shots.put(json, Shots.withRefs(Shots.take(automation), s.tree), format);
+        return deliver(json, s.tree);
+    }
+
     /**
      * Polls until the selector matches (or, with gone, matches nothing), then waits for a stable
      * tree on which the condition must still hold. Injects nothing.
@@ -379,10 +504,7 @@ final class Commands {
     private Reply waitFor(JSONObject req) throws AdbxError, JSONException {
         Selector sel = Selector.from(req, "sel");
         boolean gone = boolField(req, "gone");
-        int timeout = intField(req, "timeout_ms");
-        if (timeout <= 0 || timeout > WAIT_MAX_MS) {
-            throw new AdbxError("bad_request", "timeout_ms must be 1 to " + WAIT_MAX_MS);
-        }
+        int timeout = msField(req, "timeout_ms", 1, WAIT_MAX_MS);
         Tree base = refs.delivered();
         long deadline = SystemClock.uptimeMillis() + timeout;
         String last;
@@ -769,6 +891,22 @@ final class Commands {
             throw new AdbxError("bad_request", name + " must be a boolean");
         }
         return (Boolean) value;
+    }
+
+    private static int msField(JSONObject req, String name, int min, int max) throws AdbxError {
+        int value = intField(req, name);
+        if (value < min || value > max) {
+            throw new AdbxError("bad_request", name + " must be " + min + " to " + max);
+        }
+        return value;
+    }
+
+    private static JSONObject objField(JSONObject req, String name) throws AdbxError {
+        Object value = req.opt(name);
+        if (!(value instanceof JSONObject)) {
+            throw new AdbxError("bad_request", "missing object field " + name);
+        }
+        return (JSONObject) value;
     }
 
     private static int intField(JSONObject req, String name) throws AdbxError {

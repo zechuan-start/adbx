@@ -34,6 +34,12 @@ type response struct {
 	FillUnverified bool `json:"fill_unverified"`
 	// Matches: what wait or scroll --until found, as nodes of the returned tree.
 	Matches []node `json:"matches"`
+
+	Keyboard string `json:"keyboard"`
+	// Image is a base64 PNG or JPEG of Width x Height pixels.
+	Image  string `json:"image"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
 }
 
 type toast struct {
