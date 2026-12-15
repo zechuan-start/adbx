@@ -1,6 +1,6 @@
 ---
 name: adbx
-description: Operate a real Android phone or emulator over adb with adbx - read the screen as text, tap, type (including Chinese), scroll, swipe, wait for UI, take screenshots. Use when asked to use, test, or check an app on an Android device.
+description: Use when asked to use, test, or check an app on an Android phone or emulator - read the screen, tap, type, scroll, verify a UI change on a device (真机, 安卓手机, 手机上测, 模拟器, 点一下, 验证改动).
 ---
 
 # adbx
