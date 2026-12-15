@@ -2,7 +2,37 @@
 
 给 AI agent 用的安卓真机操作命令行. 作用类似 [agent-device](https://github.com/callstack/agent-device) 的 Android 部分, 但不往手机装任何 APK: 手机端是一个用 `app_process` 运行的 dex, 电脑端是一个 Go 单文件命令.
 
-状态: 第一版已实现, 要求 Android 14 (API 34) 及以上 (原因见 "界面稳定的判定"). 2026-12-14 在小米 API 35 上跑通 `open`, `snapshot`, `tap` (含 `--long` 和坐标), `scroll`, `fill` (中文, 清空), `key`, `close`, 空闲退出和版本升级. 2026-12-15 加了选择器, `wait`, `scroll --until` 和横向滑动 (见 "选择器", "等待", "滚动到目标"). 各项验证结果见 "首次真机验证".
+状态: 第一版已实现, 要求 Android 14 (API 34) 及以上 (原因见 "界面稳定的判定"). 2026-12-14 在小米 API 35 上跑通 `open`, `snapshot`, `tap` (含 `--long` 和坐标), `scroll`, `fill` (中文, 清空), `key`, `close`, 空闲退出和版本升级. 2026-12-15 加了选择器, `wait`, `scroll --until` 和横向滑动 (见 "选择器", "等待", "滚动到目标"). 各项验证结果见 "首次真机验证". 同日加了 `doctor`, `version`, adb server 自动启动和发版流水线 (见 "安装和上手", "构建").
+
+## 安装和上手
+
+使用者只需要一个 `adbx` 文件, 不用装 JDK, Android SDK 和 Go. 前提:
+
+- 电脑上有 adb (Android SDK Platform-Tools, macOS 可以 `brew install android-platform-tools`), 在 PATH 里. adb server 没在运行时 adbx 会自己 `adb start-server`.
+- 手机是 Android 14 (API 34) 及以上, 打开了 USB 调试并授权这台电脑. 小米系还要打开 "USB 调试(安全设置)" (见 "设备前提").
+- 只在 macOS arm64 上实际用过. Linux, Windows 和 Intel Mac 的包能编出来, 没有实测.
+
+下载: 每个 `v*` tag 的 GitHub Release 里有 `adbx-<系统>-<架构>.tar.gz` (Windows 是 `.zip`) 和 `checksums.txt`. 仓库现在是私有的, 有权限的人用 `gh` 下载:
+
+```
+gh release download --repo zechuan-start/adbx --pattern 'adbx-darwin-arm64.tar.gz'
+tar -xzf adbx-darwin-arm64.tar.gz    # 得到 adbx, 放进 PATH 里的目录
+```
+
+公开后也可以直接 `curl -LO https://github.com/zechuan-start/adbx/releases/latest/download/adbx-darwin-arm64.tar.gz`. 从源码构建见 "构建".
+
+上手:
+
+```
+adbx doctor       # 逐项检查 adb, 设备, Android 版本, 注入权限, UiAutomation
+adbx open         # 推送 dex, 启动手机端 server
+adbx snapshot     # 文字快照, 控件带 @ref
+adbx tap @kqm3    # 或 adbx tap text=登录
+adbx close        # 用完释放 UiAutomation
+adbx version      # 版本号和内嵌 dex 的 sha256, 报问题时附上
+```
+
+卸载: `adbx close`, 再 `adb shell rm /data/local/tmp/adbx-server.dex`, 最后删掉电脑上的 `adbx` 文件. adbx 在手机上只留这一个文件, 不装 APK.
 
 ## 为什么做
 
@@ -65,7 +95,8 @@
 - 每条命令开头确定一次 adb server 地址和设备, 后面的推送, 启动, 通信都用这同一个结果:
   - adb server 地址和 adb 客户端的优先级一致: `ADB_SERVER_SOCKET` (只支持 `tcp:` 形式: `tcp:PORT`, `tcp:HOST:PORT`, `tcp:[IPv6]:PORT`), 其次 `ANDROID_ADB_SERVER_ADDRESS` / `ANDROID_ADB_SERVER_PORT`, 都没有时 `127.0.0.1:5037`. 调 `adb` 命令时用 `-H` / `-P` 传同一个地址.
   - 设备: 用 `-s` 或 `ANDROID_SERIAL`. 都没给时发一次 `host:devices`, 恰好一台状态为 `device` 的才自动选, 之后都用它的 serial. 离线或未授权的设备不算 (测试机旁边常挂着一个离线的无线调试设备).
-- 错误分开报告: adb server 连不上 (`adb_unreachable`), 没有设备, 多台设备, 设备离线或未授权 (`device_error`), 手机端 server 没在运行 (`server_not_running`). 都不自动启动, 不自己猜.
+- adb server 连不上时, 地址是本机 (`localhost` 或回环 IP) 就跑一次 `adb start-server` 再连, 和 adb 命令自己的做法一样, 每条命令最多一次, stderr 写一行 `adbx: the adb server at ... was not running; started it with ...`. `adb start-server` 不带 `-H` / `-P`: adb 从同样的环境变量读地址, 而带 `-H 127.0.0.1` 时 adb 拒绝启动 (`cannot start server on remote host`, 已实测). 远程地址只报错, 不启动. 启动失败报 `adb_unreachable`, 附 adb 的输出.
+- 错误分开报告: adb server 连不上 (`adb_unreachable`), 没有设备, 多台设备, 设备离线或未授权 (`device_error`), 手机端 server 没在运行 (`server_not_running`). 除了上面的本机 adb server, 都不自动启动, 不自己猜.
 - 手机上没人监听 `adbx` 时, adb 对 `localabstract:adbx` 回 `FAIL closed` (已真机验证), 只有这一种算 `server_not_running`. 这一步的其他 `FAIL`: 信息里有 `device` 的 (比如中途 `device offline`) 报 `device_error`, 其余报 `adb_error`, 都带原始信息. 所以 `close` 只在确认没有 server 时才说 `server not running`.
 - 连上之后没收到响应就断开, 说明 server 中途关闭或崩溃, 报 `internal`, 动作可能已经执行.
 - 超时: 连接的截止时间取自命令的 30 秒 context. socket 截止时间先到时 (context 的计时还没标记) 也算 `timeout`, 不报成别的错.
@@ -103,6 +134,8 @@
 | `adbx wait [--gone] [--timeout 10s] 选择器` | 等选择器出现 (`--gone`: 消失), 再等界面稳定, 返回差异 (见 "等待") |
 | `adbx key back\|enter\|home` | 注入按键, 等界面稳定, 返回差异 |
 | `adbx close` | 让 server 断开 UiAutomation 并退出; 确认没在运行时提示并以 0 退出 |
+| `adbx doctor` | 逐项检查并各输出一行 `ok` / `fail` / `skip` (见 "doctor"), 有失败时退出码 1 |
+| `adbx version` | 输出版本号, 平台, Go 版本和内嵌 dex 的 sha256, 不连 adb |
 
 - 目标: 上一次输出里的 `@ref`, 或一个选择器 (`text=文字`, `text~=文字`, `id=名字`, 见 "选择器").
 - 选设备照 adb 的习惯: 全局 `-s SERIAL`, 没给时读 `ANDROID_SERIAL`, 都没有就自动选唯一一台 (见 "通信").
@@ -115,6 +148,22 @@
   - 截图: 直接用 `adb exec-out screencap -p`.
   - 组合选择器 (同时按类名和文字), 按序号选第几个, 坐标滑动和多指手势.
   - iOS, 录制回放.
+
+### doctor
+
+给第一次用的人自查, 按顺序检查, 前一项失败时依赖它的项输出 `skip` 和原因:
+
+| 项 | 怎么查 | 失败时 |
+|---|---|---|
+| `adb` | PATH 里找 `adb`, 跑 `adb version` | 提示装 Platform-Tools |
+| `adb server` | 发 `host:version`; 本机地址没在运行时会自动启动 (见 "通信") | 原样带 `adb_unreachable` |
+| `device` | 选设备同其他命令; `host-serial:<serial>:get-state` 必须是 `device` (`-s` 给的 serial 其他命令不预先查) | 设备不存在, 离线, 未授权 |
+| `android` | `ro.build.version.sdk` 至少 34. 和 server 启动时的 `api_level` 检查是同一条要求, 这里提前说明原因 | 写明版本和要求 |
+| `input` | 只有小米 (`ro.product.manufacturer` 为 Xiaomi, 红米和 POCO 也是) 查 `persist.security.adbinput=1`. 其他厂商没有不产生副作用的检查办法, 输出 `skip`, 提示 `inject_denied` 就是系统拦了注入 | 提示打开 "USB 调试(安全设置)" |
+| `uiautomation` | server 已在运行就用 `hello` 的结果 (版本不同也算通过, 提示 `open` 会替换). 没在运行就照 `open` 推送 dex, 启动 (空闲退出 60 秒, 防止下一步失败时一直占着), 等 `hello`, 再 `shutdown` | 带 `server_start_failed` 的阶段和日志 |
+
+- doctor 会短暂占用 UiAutomation, 和 `open` 一样不要和 `uiautomator dump`, Maestro 同时跑. 它不点击, 不注入按键.
+- 失败时最后一行 stderr 是 `error doctor_failed: N check(s) failed`.
 
 ### 快照: 读哪些窗口
 
@@ -367,12 +416,13 @@ Go 这边产生的错误码 (和 server 的错误码同一套格式, 见 "协议
 
 | code | 含义 |
 |---|---|
-| `adb_unreachable` | 连不上本机 adb server |
+| `adb_unreachable` | 连不上 adb server; 本机地址时自动 `adb start-server` 也失败了, 或启动后还是连不上 |
 | `device_error` | 没有设备, 多台设备没指定, 设备离线或未授权 (包括连手机 socket 时才发现的). message 写明是哪种 |
 | `adb_error` | `adb` 命令 (推送, shell) 返回错误, message 原样带上 |
 | `server_not_running` | 连不上手机上的 `localabstract:adbx` |
 | `server_start_failed` | `open` 启动后等不到 `hello`, message 附失败阶段和本次启动的日志 |
 | `timeout` | 单条命令超过 30 s, 动作是否执行未知 |
+| `doctor_failed` | `doctor` 有检查项失败, 每项原因在 stdout 的 `fail` 行 |
 | `internal` | 连上 server 后没收到响应就断开 (server 中途关闭或崩溃), 响应不是合法 JSON, 成功响应缺了该有的字段 (比如动作结果没有 `view`, 或 `view`, `op` 是不认识的值; 不会当成 `no UI change`), 或结果写 stdout 失败. 动作可能已经执行 |
 
 ## 协议
@@ -464,13 +514,16 @@ server 错误码 (message 用英文):
 ## 目录
 
 ```
-main.go              命令行解析, 退出码
-adb.go               adb server 地址, 选设备, adb host 协议, 调 adb 命令
+main.go              命令行解析, 退出码, version
+adb.go               adb server 地址和自动启动, 选设备, adb host 协议, 调 adb 命令
 client.go            一次请求一个连接, 响应结构
 server.go            open / close: 版本比较, 部署 dex, 启动, 等 hello
+doctor.go            doctor 的各项检查
 format.go            文字输出: 转义, 截断, 快照和差异
 format_test.go       格式, 参数解析, 输出写失败的单元测试
 client_test.go       响应结构检查, ADB_SERVER_SOCKET 解析的单元测试
+adb_test.go          adb server 自动启动 (用假的 adb 脚本) 的单元测试
+doctor_test.go       doctor 的版本和注入检查的单元测试
 server/src/adbx/     手机端 Java 源码
   Main.java          入口: 主 Looper, HandlerThread, 连接 UiAutomation, 配置窗口读取
   Hidden.java        隐藏 API 的反射, 只在这一个类里
@@ -484,19 +537,34 @@ server/src/adbx/     手机端 Java 源码
   Diff.java          节点差异
   Input.java         注入触摸和按键
   Toasts.java        toast 事件队列
-scripts/build.sh     生成 dex 到 build/, 再 go vet, go test, go build, 装到 ~/.local/bin/adbx
+scripts/build.sh     生成 dex, go vet, go test, 编出 build/adbx; 可选安装和打发布包
+.github/workflows/release.yml   推 v* tag 时用 build.sh 打包并发 GitHub Release
 build/               构建产物 (gitignore), go:embed 从这里取 dex
 ```
 
 ## 构建
 
-只有一步: `scripts/build.sh`. 它依次:
+构建逻辑只在 `scripts/build.sh` 一处, 本机和发版流水线都用它:
+
+```
+scripts/build.sh                      # 编出 build/adbx
+scripts/build.sh --install ~/.local/bin   # 再装成 ~/.local/bin/adbx (本机日常用这个)
+scripts/build.sh --release            # 再打 5 个平台的发布包到 build/release
+```
+
+它依次:
 
 1. 用 JDK 17 的 `javac --release 8` 编译 `server/src`, `$ANDROID_HOME/platforms/android-35/android.jar` 放在 classpath 上. 不能放 bootclasspath: android.jar 里的 `LambdaMetafactory` 没有 `metafactory`, javac 编译 lambda 会失败;
 2. 用 `$ANDROID_HOME/build-tools/36.1.0/d8 --min-api 34` (d8 一般不在 PATH 上) 转成 `build/adbx-server.dex`;
-3. `go vet`, `go test`, 然后 `go build` 装到 `~/.local/bin/adbx`, 用 `command -v adbx` 验证.
+3. `go vet`, `go test`, 再 `go build -trimpath -ldflags "-s -w -X main.version=..."` 编出 `build/adbx`. 去掉调试信息后约 3.5 MB (不去约 5.2 MB), 代价是崩溃栈没有源码行号;
+4. `--install DIR`: 先复制成 `DIR/adbx.tmp` 再改名覆盖 (原地覆盖正在运行或已签名的可执行文件可能把它弄坏), 然后跑一次 `DIR/adbx version` 确认;
+5. `--release`: 用 `CGO_ENABLED=0` 交叉编译 darwin/arm64, darwin/amd64, linux/amd64, linux/arm64, windows/amd64. 每个包里只有一个 `adbx` (Windows 是 `adbx.exe`), 包名不带版本号, 这样 `releases/latest/download/<包名>` 是固定地址. 另外生成 `checksums.txt` (`shasum -a 256` 格式). dex 和电脑平台无关, 只编一次.
+
+版本号取 `ADBX_VERSION`, 没设时取 `git describe --tags --always --dirty`. 不经过脚本直接 `go build` 的版本号是 `dev`.
 
 android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑别的版本.
+
+发版: 推一个 `v*` tag (比如 `git tag v0.1.0 && git push origin v0.1.0`), `.github/workflows/release.yml` 在 ubuntu-24.04 上装 Go (版本取 go.mod), Temurin JDK 17, 用 sdkmanager 补齐 android-35 和 build-tools 36.1.0 (runner 镜像本来就有, 这一步防止镜像以后去掉), 跑 `ADBX_VERSION=<tag> scripts/build.sh --release`, 再 `gh release create` 把 `build/release/*` 发到这个 tag 的 Release, 说明自动生成.
 
 刚 clone 下来没跑过脚本时, `build/adbx-server.dex` 不存在, `go build` 会因为 `go:embed` 找不到文件而失败, 这是预期的.
 
@@ -512,7 +580,7 @@ android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑
 
 ## 主要风险
 
-- 同一时间只能有一个 UiAutomation 连接: adbx 开着时, `uiautomator dump`, Maestro, agent-device 都会冲突, 反过来也一样. 所以 `open` 和 `close` 保持显式, 不在其他命令里自动启动 server, 并且有空闲退出.
+- 同一时间只能有一个 UiAutomation 连接: adbx 开着时, `uiautomator dump`, Maestro, agent-device 都会冲突, 反过来也一样. 所以 `open` 和 `close` 保持显式, 不在其他命令里自动启动 server (`doctor` 检查时起一下马上停掉, 不留着), 并且有空闲退出.
 - 影响用户的无障碍服务: 用 `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` 连接, 避免暂停 TalkBack 等服务. 测试机没有开启任何无障碍服务, 实际效果还没验证.
 - 影响用户的旋转设置: `UiAutomationConnection` 断开时会恢复连接时记下的旋转设置 (对照源码确认), 连接期间用户手动改的旋转设置可能被改回去.
 - 隐藏 API: 外部 dex 反射访问在小米 API 35 上可以; 构造函数是 deprecated 的. 其他 ROM 和 API 版本要逐台验证.
@@ -562,6 +630,12 @@ android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑
 - 回归: `snapshot`, `tap @ref`, `key back`, `scroll @ref down`, `close` 正常.
 - 按 Codex 审查意见修改后 (每次滑动前重新确认容器或焦点窗口, 到头判断加比位置, 确认前清缓存, 不完整的树上不认唯一, `wait` 不用过期的树判断, 请求带 sha256) 回归: 没带或带错 sha256 的请求报 `version_mismatch` 且 `dispatched` 为 false, `hello` 照常; 上面的选择器, `wait`, `scroll --until` (含到底判断和 `page_changed`), 横向翻页都重跑通过; `wait --timeout 300ms` 按时报 `wait_timeout`.
 
+`doctor`, `version`, adb server 自动启动 (2026-12-15, 同一台测试机):
+
+- `doctor` 在 server 没运行时 6 项全部 `ok`, 约 1.2 秒, 结束后手机上没有 adbx 进程; server 在运行时 `uiautomation` 用 `hello` 结果. `-s bogus123` 报 `device 'bogus123' not found`, 离线的无线调试设备报 `device offline`, 后面三项 `skip`, 退出码 1. PATH 里没有 adb 时第一项 `fail`, 其余 `skip`.
+- `adb kill-server` 后: `doctor` 自动启动 adb server 并看到设备 (约 4 秒); 带 `ANDROID_SERIAL` 的 `open` 第一次连接时自动启动, 正常起 server; `snapshot` 自动启动后正确报 `server_not_running`. `ANDROID_ADB_SERVER_ADDRESS=adb-host.invalid` 不启动, 报 `adb_unreachable ... (adbx starts only a local adb server)`. `adb -H 127.0.0.1 -P 5037 start-server` 实测报 `cannot start server on remote host`, 所以自动启动不带地址参数.
+- `scripts/build.sh --install ~/.local/bin --release`: 5 个包的 `checksums.txt` 校验通过, 解出的 darwin/arm64 和 darwin/amd64 (Rosetta) 可执行文件 `version` 正常. Linux 和 Windows 包只确认了内容, 没有运行. 发版流水线还没在 GitHub 上跑过.
+
 没在真机上触发的新分支: 控件窗口掉到焦点窗口后面报 `covered` (展开通知栏时 HyperOS 上旧节点 `refresh()` 直接失败, 报的是 `stale_ref`; 设置里改设备名称是新页面不是对话框), `fill_unverified`, 写响应失败后不提交 ref 和 toast, 中途 `FAIL device offline`, socket 截止时间先到的超时. 这些按代码和单元测试确认.
 
 ## 设备前提
@@ -569,6 +643,7 @@ android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑
 - `adb shell uiautomator dump` 能导出, `adb shell input tap` 能点击. 两项都通, 方案才成立.
 - 小米系要打开 "USB 调试(安全设置)" (`persist.security.adbinput=1`), 否则注入点击报 SecurityException.
 - 企业管控机可能连 shell 注入也禁止, 用之前先测上面两项.
+- 别人的设备先跑 `adbx doctor`, 它覆盖 Android 版本, 小米的注入开关和 UiAutomation. 其他厂商的注入拦截它查不出来, 要看第一次 `tap` 是不是 `inject_denied`.
 
 已验证:
 

@@ -18,6 +18,8 @@ type device struct {
 	host   string
 	port   string
 	serial string
+	// triedStart: this command already ran `adb start-server`; it is tried once.
+	triedStart bool
 }
 
 // adbServerAddr follows adb's own precedence: ADB_SERVER_SOCKET, then
@@ -102,14 +104,33 @@ func resolveDevice(ctx context.Context, serial string) (*device, error) {
 	}
 }
 
+// dial connects to the adb server. A local server that does not answer is started once with
+// `adb start-server`, as the adb command itself does; a remote one is only reported.
 func (d *device) dial(ctx context.Context) (net.Conn, error) {
+	conn, err := d.dialOnce(ctx)
+	if err == nil || !isCode(err, "adb_unreachable") || d.triedStart {
+		return conn, err
+	}
+	addr := net.JoinHostPort(d.host, d.port)
+	if !isLocalHost(d.host) {
+		return nil, &cliError{code: "adb_unreachable", message: err.(*cliError).message + " (adbx starts only a local adb server)"}
+	}
+	d.triedStart = true
+	if err := startADBServer(ctx); err != nil {
+		return nil, err
+	}
+	fmt.Fprintln(os.Stderr, "adbx: the adb server at "+addr+" was not running; started it with `adb start-server`")
+	return d.dialOnce(ctx)
+}
+
+func (d *device) dialOnce(ctx context.Context) (net.Conn, error) {
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(d.host, d.port))
 	if err != nil {
 		if timedOut(ctx, err) {
 			return nil, timeoutError()
 		}
-		return nil, &cliError{code: "adb_unreachable", message: fmt.Sprintf("cannot connect to adb server at %s: %v (is it running? try `adb start-server`)", net.JoinHostPort(d.host, d.port), err)}
+		return nil, &cliError{code: "adb_unreachable", message: fmt.Sprintf("cannot connect to adb server at %s: %v", net.JoinHostPort(d.host, d.port), err)}
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := conn.SetDeadline(deadline); err != nil {
@@ -223,6 +244,23 @@ func wrapConnErr(ctx context.Context, code string, err error) error {
 // fire before the context's own timer has marked it done.
 func timedOut(ctx context.Context, err error) bool {
 	return ctx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+func isLocalHost(host string) bool {
+	return host == "localhost" || net.ParseIP(host).IsLoopback()
+}
+
+// startADBServer runs `adb start-server` with no address flags: adb reads the same environment
+// variables as adbServerAddr, and with -H it would not start a server at all.
+func startADBServer(ctx context.Context) error {
+	out, err := exec.CommandContext(ctx, "adb", "start-server").CombinedOutput()
+	if ctx.Err() != nil {
+		return timeoutError()
+	}
+	if err != nil {
+		return &cliError{code: "adb_unreachable", message: fmt.Sprintf("the adb server was not running and `adb start-server` failed: %v: %s", err, strings.TrimSpace(string(out)))}
+	}
+	return nil
 }
 
 // adb runs the adb command against the resolved server and device.

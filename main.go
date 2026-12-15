@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// version is set at build time with -ldflags "-X main.version=..."; scripts/build.sh does it.
+var version = "dev"
 
 const commandTimeout = 30 * time.Second
 
@@ -37,6 +41,8 @@ commands:
                                  print what changed
   key back|enter|home            press a key, then print what changed
   close                          stop the server and release UiAutomation
+  doctor                         check adb, the device and UiAutomation, one line each
+  version                        print the adbx version and the embedded dex sha256
 
 TARGET: @ref from the last output, or SEL
 SEL: text=TEXT (text or description equals TEXT), text~=TEXT (contains TEXT),
@@ -111,9 +117,25 @@ func dispatch(args []string) (string, error) {
 		return "", &usageError{msg: "missing command"}
 	}
 	cmd, rest := args[0], args[1:]
-	if cmd == "-h" || cmd == "--help" || cmd == "help" {
+	switch cmd {
+	case "-h", "--help", "help":
 		fmt.Println(usageText)
 		return cmd, nil
+	case "version", "--version":
+		if len(rest) != 0 {
+			return cmd, &usageError{msg: "version takes no arguments"}
+		}
+		fmt.Printf("adbx %s (%s/%s, %s)\ndex sha256 %s\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version(), serverSHA)
+		return cmd, nil
+	case "doctor":
+		// Doctor reports a missing adb server or device as a check line, so it resolves the
+		// device itself.
+		if len(rest) != 0 {
+			return cmd, &usageError{msg: "doctor takes no arguments"}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+		defer cancel()
+		return cmd, cmdDoctor(ctx, serial)
 	}
 	run, err := parse(cmd, rest)
 	if err != nil {

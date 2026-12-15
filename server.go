@@ -60,23 +60,29 @@ func cmdOpen(ctx context.Context, d *device, idle int) error {
 	case !isCode(err, "server_not_running"):
 		return err
 	}
-	if err := deploy(ctx, d); err != nil {
-		return err
-	}
-	started, err := start(ctx, d, idle)
-	if err != nil {
-		return err
-	}
-	h, err = waitHello(ctx, d, idle, started.pid)
-	var sf *startFailed
-	if errors.As(err, &sf) {
-		return &cliError{code: "server_start_failed", message: sf.msg + startLogs(ctx, d, started.since)}
-	}
+	h, err = launch(ctx, d, idle)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("server started (pid %d, idle %s)\n", h.PID, formatIdle(h.IdleExit))
 	return nil
+}
+
+// launch deploys the dex, starts a server and waits until it answers hello.
+func launch(ctx context.Context, d *device, idle int) (*response, error) {
+	if err := deploy(ctx, d); err != nil {
+		return nil, err
+	}
+	started, err := start(ctx, d, idle)
+	if err != nil {
+		return nil, err
+	}
+	h, err := waitHello(ctx, d, idle, started.pid)
+	var sf *startFailed
+	if errors.As(err, &sf) {
+		return nil, &cliError{code: "server_start_failed", message: sf.msg + startLogs(ctx, d, started.since)}
+	}
+	return h, err
 }
 
 // deploy pushes the embedded dex unless the device already has the same bytes.
