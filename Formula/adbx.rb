@@ -8,22 +8,22 @@ class Adbx < Formula
   on_macos do
     on_arm do
       url "https://github.com/zechuan-start/adbx/releases/download/v0.1.0/adbx-darwin-arm64.tar.gz"
-      sha256 "31c0d26af3d98158c19f6c85b629366e5191f3dab18838dd0fe5738caec15865"
+      sha256 "7921c95a6698328bdfb7e01f0ec22dcf6050ea261560ee1ed69a3d6f680a93b9"
     end
     on_intel do
       url "https://github.com/zechuan-start/adbx/releases/download/v0.1.0/adbx-darwin-amd64.tar.gz"
-      sha256 "76919a12b51b7b5bb6b341ec9180faa576275daaa62e7a95b2574609e20c2dc9"
+      sha256 "4d20861e6826f8e3f8e8ed7d5697c8616c5b82f4d672889afcd49980d8d4e703"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/zechuan-start/adbx/releases/download/v0.1.0/adbx-linux-arm64.tar.gz"
-      sha256 "aaa0e2856a94c3011f0a341be609319cf4a0c9cba7863261e6e8cdd5abbe72bb"
+      sha256 "e463f2754c56fcd293717640ee95a836ee43854699ff40c10529769123ccf116"
     end
     on_intel do
       url "https://github.com/zechuan-start/adbx/releases/download/v0.1.0/adbx-linux-amd64.tar.gz"
-      sha256 "452d3ed0c4930a8fccab6072b27026e149763c45079476dc9ba05906bc18cf9d"
+      sha256 "d2e3c91635a5fea2d4c5be91b865418f53ae33cac0501b7c550540c1c7742dce"
     end
   end
 
