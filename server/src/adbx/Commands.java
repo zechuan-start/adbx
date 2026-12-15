@@ -665,7 +665,7 @@ final class Commands {
 
     /**
      * The node cache is only invalidated by accessibility events, which may arrive late or not at
-     * all, so every read starts from an empty cache. See README "界面稳定的判定" for the cost.
+     * all, so every read starts from an empty cache. See docs/design.md "界面稳定的判定" for the cost.
      */
     private Tree read() throws AdbxError {
         automation.clearCache();

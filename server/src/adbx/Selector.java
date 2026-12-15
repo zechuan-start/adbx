@@ -8,7 +8,7 @@ import java.util.List;
 
 /**
  * Names nodes by what the snapshot prints instead of by ref: one term, matched against the kept
- * nodes of a tree. See README "选择器".
+ * nodes of a tree. See docs/design.md "选择器".
  */
 final class Selector {
     private final String key;

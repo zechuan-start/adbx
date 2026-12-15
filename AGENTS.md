@@ -1,6 +1,6 @@
 # adbx Agent 说明
 
-项目目标, 架构和命令设计见 [README.md](README.md), 改设计时同步更新 README, 不另开第二份设计文档.
+使用说明在 [README.md](README.md), 只写用户要知道的: 安装, 命令, 输出, 错误码, 设备前提. 架构, 设计取舍, 协议, 构建和真机验证记录在 [docs/design.md](docs/design.md), 改设计时同步更新它, 不另开别的设计文档. 改了命令行为时 README, docs/design.md 和给 agent 的 [skills/adbx/SKILL.md](skills/adbx/SKILL.md) 都要对上.
 
 ## 约定
 
@@ -15,4 +15,4 @@
 - 用户会同时用测试机. 每次点击前先查前台 (`adb shell dumpsys activity activities | grep -m1 topResumedActivity`), 和预期不符就停.
 - adbx server 开着时不要跑 `uiautomator dump`, Maestro 或 agent-device, 它们抢同一个 UiAutomation 连接. 用完 `adbx close`.
 - 只清理 adbx 自己的文件. `/data/local/tmp` 下的 adb-gui dex, `.studio`, `u2.jar` 等属于其他工具, 不动.
-- 新设备先测 `uiautomator dump` 和 `input tap`, 结果补进 README 的已验证表.
+- 新设备先测 `uiautomator dump` 和 `input tap`, 结果补进 README "设备前提" 的已验证表, adbx 各项功能的验证记录写进 docs/design.md 的 "真机验证".
