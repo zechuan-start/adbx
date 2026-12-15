@@ -14,18 +14,20 @@
 - 手机打开了 USB 调试并授权这台电脑. 小米系还要打开 "USB 调试(安全设置)" (见 "设备前提").
 - 只在 macOS arm64 上实际用过. Linux, Windows 和 Intel Mac 的包能编出来, 没有实测.
 
-不用装 JDK, Android SDK 和 Go. 每个 `v*` tag 的 GitHub Release 里有 `adbx-<系统>-<架构>.tar.gz` (Windows 是 `.zip`) 和 `checksums.txt`. 仓库现在是私有的, 有权限的人用 `gh` 下载:
-
-```
-gh release download --repo zechuan-start/adbx --pattern 'adbx-darwin-arm64.tar.gz'
-tar -xzf adbx-darwin-arm64.tar.gz    # 得到 adbx, 放进 PATH 里的目录
-```
-
-公开后也可以直接 `curl -LO https://github.com/zechuan-start/adbx/releases/latest/download/adbx-darwin-arm64.tar.gz`, 或者用 Homebrew (macOS, Linux, 装最新版):
+不用装 JDK, Android SDK 和 Go. 用 Homebrew (macOS, Linux):
 
 ```
 brew tap zechuan-start/adbx https://github.com/zechuan-start/adbx
 brew install zechuan-start/adbx/adbx
+```
+
+或者从 [Releases](https://github.com/zechuan-start/adbx/releases) 下载 `adbx-<系统>-<架构>.tar.gz` (Windows 是 `.zip`), 解压得到一个 `adbx`, 放进 PATH 里的目录. 系统和架构: `darwin-arm64` (Apple 芯片), `darwin-amd64`, `linux-amd64`, `linux-arm64`, `windows-amd64`.
+
+```
+curl -LO https://github.com/zechuan-start/adbx/releases/latest/download/adbx-darwin-arm64.tar.gz \
+     -LO https://github.com/zechuan-start/adbx/releases/latest/download/checksums.txt
+shasum -a 256 -c --ignore-missing checksums.txt
+tar -xzf adbx-darwin-arm64.tar.gz
 ```
 
 从源码构建见 "从源码构建".
