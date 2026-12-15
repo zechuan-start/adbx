@@ -13,6 +13,7 @@ import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -27,6 +28,11 @@ final class Commands {
     private static final long SAMPLE_MS = 200;
     /** Below this a swipe cannot move far enough to scroll reliably. */
     private static final int MIN_SWIPE_SPAN = 200;
+    /** wait polls at most this long; with the stable wait after it, it fits the client's 30 s. */
+    private static final int WAIT_MAX_MS = 20_000;
+    /** scroll --until stops after this many swipes or this much time, whichever comes first. */
+    private static final int UNTIL_MAX_SWIPES = 10;
+    private static final long UNTIL_BUDGET_MS = 20_000;
 
     /**
      * A response, and what to record once the client has it: the delivered tree (the ref and diff
@@ -45,21 +51,40 @@ final class Commands {
     private static final class Stable {
         final Tree tree;
         final boolean stable;
+        /**
+         * Set when the budget ran out and the final read failed: {@link #tree} is then an older
+         * read, not the current screen.
+         */
+        final AdbxError lastReadError;
 
-        Stable(Tree tree, boolean stable) {
+        Stable(Tree tree, boolean stable, AdbxError lastReadError) {
             this.tree = tree;
             this.stable = stable;
+            this.lastReadError = lastReadError;
         }
     }
 
-    /** A vertical line through a region: where a swipe can travel. */
-    private static final class Column {
-        int x;
-        int top;
-        int bottom;
+    /** A node to act on, and how the request named it (@ref or selector) for messages. */
+    private static final class Target {
+        final Node node;
+        final String label;
 
-        int height() {
-            return bottom - top;
+        Target(Node node, String label) {
+            this.node = node;
+            this.label = label;
+        }
+    }
+
+    /** A straight line through a region along which a swipe can travel. */
+    private static final class Track {
+        /** x of a vertical track, y of a horizontal one. */
+        int cross;
+        /** Top and bottom, or left and right. */
+        int start;
+        int end;
+
+        int length() {
+            return end - start;
         }
     }
 
@@ -96,6 +121,10 @@ final class Commands {
         input = new Input(automation);
         textSet = false;
         try {
+            if (!cmd.equals("hello")) {
+                // hello is how the client finds out the version; everything else must match it.
+                checkVersion(req);
+            }
             if (action) {
                 // The node cache only follows accessibility events: check targets against
                 // current windows and nodes, as a snapshot would.
@@ -114,6 +143,8 @@ final class Commands {
                     return fill(req);
                 case "key":
                     return key(req);
+                case "wait":
+                    return waitFor(req);
                 default:
                     return new Reply(error("unknown_cmd", "unknown cmd: " + cmd, null), null);
             }
@@ -139,6 +170,18 @@ final class Commands {
             json.put("dispatched", dispatched.booleanValue());
         }
         return json;
+    }
+
+    /**
+     * A request from a client built with another dex could carry fields this server does not
+     * know and would ignore, so it is refused before anything runs.
+     */
+    private void checkVersion(JSONObject req) throws AdbxError {
+        Object value = req.opt("sha256");
+        if (!sha256.equals(value)) {
+            throw new AdbxError("version_mismatch", "adbx and the running server are different versions;"
+                    + " run adbx open");
+        }
     }
 
     private JSONObject hello(JSONObject req) throws AdbxError, JSONException {
@@ -167,18 +210,13 @@ final class Commands {
     }
 
     private Reply tap(JSONObject req) throws AdbxError, JSONException {
-        boolean hasRef = req.has("ref");
-        if (hasRef == (req.has("x") || req.has("y"))) {
-            throw new AdbxError("bad_request", "tap needs either ref or x and y");
+        if (namesTarget(req) == (req.has("x") || req.has("y"))) {
+            throw new AdbxError("bad_request", "tap needs ref, sel, or x and y");
         }
-        Object longValue = req.opt("long");
-        if (longValue != null && !(longValue instanceof Boolean)) {
-            throw new AdbxError("bad_request", "long must be a boolean");
-        }
-        boolean longPress = Boolean.TRUE.equals(longValue);
+        boolean longPress = boolField(req, "long");
         Point point;
-        if (hasRef) {
-            point = tapPoint(confirm(stringField(req, "ref")));
+        if (namesTarget(req)) {
+            point = tapPoint(target(req));
         } else {
             point = new Point(intField(req, "x"), intField(req, "y"));
             Rect size = screen.size();
@@ -194,38 +232,114 @@ final class Commands {
 
     private Reply scroll(JSONObject req) throws AdbxError, JSONException {
         String dir = stringField(req, "dir");
-        if (!dir.equals("up") && !dir.equals("down")) {
-            throw new AdbxError("bad_request", "dir must be up or down");
+        if (!dir.equals("up") && !dir.equals("down") && !dir.equals("left") && !dir.equals("right")) {
+            throw new AdbxError("bad_request", "dir must be up, down, left or right");
         }
-        Region region = req.has("ref") ? visibleRegion(confirm(stringField(req, "ref"))) : focusedRegion();
-        Column col = tallestColumn(region);
-        if (col.height() < MIN_SWIPE_SPAN) {
-            throw new AdbxError("not_visible", "visible area is " + col.height() + "px tall, too short to swipe");
-        }
-        int top = col.top + col.height() / 4;
-        int bottom = col.bottom - col.height() / 4;
+        Selector until = req.has("until") ? Selector.from(req, "until") : null;
+        Target container = namesTarget(req) ? target(req) : null;
         Tree base = refs.delivered();
-        // "down" shows what is below: the finger moves up.
-        if (dir.equals("down")) {
-            input.swipe(col.x, bottom, top);
-        } else {
-            input.swipe(col.x, top, bottom);
+        if (until == null) {
+            swipe(scrollRegion(container), dir);
+            return finish(base, null, null);
         }
-        return finish(base, null, null);
+        return scrollUntil(base, container, dir, until);
+    }
+
+    /**
+     * Swipes until the selector matches, the content stops moving, the page changes, or the swipe
+     * or time limit is hit. Every check is made on a stable tree: right after a swipe the list may still bounce
+     * (MIUI overscroll), and a moving list never reads the same twice.
+     */
+    private Reply scrollUntil(Tree base, Target container, String dir, Selector until)
+            throws AdbxError, JSONException {
+        long deadline = SystemClock.uptimeMillis() + UNTIL_BUDGET_MS;
+        Stable cur = current(waitStable());
+        for (int swipes = 0; ; swipes++) {
+            if (!until.find(cur.tree).isEmpty()) {
+                return respond(base, cur, null, null, until);
+            }
+            if (swipes == UNTIL_MAX_SWIPES || SystemClock.uptimeMillis() >= deadline) {
+                throw new AdbxError("not_found", until + " not found after " + count(swipes, "swipe")
+                        + "; run the command again to keep scrolling");
+            }
+            Region region;
+            if (container != null) {
+                // Re-check and re-measure after every wait: a collapsing toolbar can move the list.
+                region = visibleRegion(check(container));
+            } else {
+                region = focusedRegion(cur.tree.focusedId);
+            }
+            swipe(region, dir);
+            Stable after = current(waitStable());
+            if (after.tree.focusedId != cur.tree.focusedId) {
+                // Never keep swiping on a page the agent has not seen (a dialog, another app).
+                throw new AdbxError("page_changed", "the focused window changed after "
+                        + count(swipes + 1, "swipe") + " while looking for " + until + "; run snapshot");
+            }
+            // An unstable read cannot show that nothing moved.
+            if (cur.stable && after.stable && after.tree.sameAs(cur.tree) && after.tree.samePlaces(cur.tree)) {
+                throw new AdbxError("not_found", until + " not found: the screen did not change after "
+                        + count(swipes + 1, "swipe") + " (the end of the content, or a view whose scrolling"
+                        + " does not show in the accessibility tree)");
+            }
+            cur = after;
+        }
+    }
+
+    private Region scrollRegion(Target container) throws AdbxError {
+        return container != null ? visibleRegion(container) : focusedRegion();
+    }
+
+    /** A stable result whose tree is the current screen; an older tree is not acted on. */
+    private static Stable current(Stable s) throws AdbxError {
+        if (s.lastReadError != null) {
+            throw s.lastReadError;
+        }
+        return s;
+    }
+
+    /**
+     * One swipe along the longest line of the region. Vertically it covers the middle half, so
+     * consecutive views of a list overlap. Horizontal content is mostly paged (banners, tabs, the
+     * launcher), and without a fling a pager turns only past about 60% of a page (ViewPager; a 50%
+     * drag left the MIUI launcher in place), so it covers the middle two thirds. "down" and
+     * "right" show what comes next: the finger moves toward the start.
+     */
+    private void swipe(Region region, String dir) throws AdbxError {
+        boolean vertical = dir.equals("up") || dir.equals("down");
+        Track t = vertical ? tallestColumn(region) : widestRow(region);
+        if (t.length() < MIN_SWIPE_SPAN) {
+            throw new AdbxError("not_visible", "visible area is " + t.length() + "px "
+                    + (vertical ? "tall" : "wide") + ", too short to swipe");
+        }
+        int margin = vertical ? t.length() / 4 : t.length() / 6;
+        int near = t.start + margin;
+        int far = t.end - margin;
+        boolean next = dir.equals("down") || dir.equals("right");
+        int from = next ? far : near;
+        int to = next ? near : far;
+        if (vertical) {
+            input.swipe(t.cross, from, t.cross, to);
+        } else {
+            input.swipe(from, t.cross, to, t.cross);
+        }
     }
 
     private Reply fill(JSONObject req) throws AdbxError, JSONException {
-        String ref = stringField(req, "ref");
+        if (!namesTarget(req)) {
+            throw new AdbxError("bad_request", "fill needs ref or sel");
+        }
         Object text = req.opt("text");
         if (!(text instanceof String)) {
             throw new AdbxError("bad_request", "fill needs text (use \"\" to clear)");
         }
-        Node node = confirm(ref);
+        Target t = target(req);
+        Node node = t.node;
         // ACTION_SET_TEXT needs no touch, so the field may be scrolled off or under the keyboard,
         // but it must belong to the page the agent is looking at.
-        targetWindow(node, screen.windows(screen.size()));
+        targetWindow(t, screen.windows(screen.size()));
         if (!node.info.isEditable() || !Screen.hasAction(node.info, AccessibilityAction.ACTION_SET_TEXT)) {
-            throw new AdbxError("not_editable", "@" + ref + " is not editable");
+            throw new AdbxError("not_editable", t.label + " is not editable");
         }
         Tree base = refs.delivered();
         Bundle args = new Bundle();
@@ -258,13 +372,81 @@ final class Commands {
         return finish(base, null, null);
     }
 
+    /**
+     * Polls until the selector matches (or, with gone, matches nothing), then waits for a stable
+     * tree on which the condition must still hold. Injects nothing.
+     */
+    private Reply waitFor(JSONObject req) throws AdbxError, JSONException {
+        Selector sel = Selector.from(req, "sel");
+        boolean gone = boolField(req, "gone");
+        int timeout = intField(req, "timeout_ms");
+        if (timeout <= 0 || timeout > WAIT_MAX_MS) {
+            throw new AdbxError("bad_request", "timeout_ms must be 1 to " + WAIT_MAX_MS);
+        }
+        Tree base = refs.delivered();
+        long deadline = SystemClock.uptimeMillis() + timeout;
+        String last;
+        while (true) {
+            long readStart = SystemClock.uptimeMillis();
+            try {
+                Tree cur = read();
+                last = unmet(sel, gone, cur);
+                if (last == null) {
+                    // The condition must hold on the current, settled screen, not an older read.
+                    Stable s = current(waitStable());
+                    last = unmet(sel, gone, s.tree);
+                    if (last == null) {
+                        return respond(base, s, null, null, gone ? null : sel);
+                    }
+                }
+            } catch (AdbxError e) {
+                // Unknown, not met: keep polling, and say so if time runs out.
+                last = e.code + ": " + e.getMessage();
+            }
+            long now = SystemClock.uptimeMillis();
+            if (now >= deadline) {
+                throw new AdbxError("wait_timeout", sel + " after " + timeout + " ms: " + last);
+            }
+            // The last read starts no later than the deadline.
+            SystemClock.sleep(Math.max(0, Math.min(readStart + SAMPLE_MS, deadline) - now));
+        }
+    }
+
+    /** Why the wait condition fails on this tree, or null when it holds. */
+    private static String unmet(Selector sel, boolean gone, Tree tree) {
+        boolean found = !sel.find(tree).isEmpty();
+        if (!gone) {
+            return found ? null : "not on screen";
+        }
+        if (found) {
+            return "still on screen";
+        }
+        // In a partial read a missing node may just be unreadable.
+        return tree.partial() ? "screen only partly readable" : null;
+    }
+
     /** After an action: wait for a stable tree, then answer with a diff or a full snapshot. */
     private Reply finish(Tree base, Node filled, String requested) throws AdbxError, JSONException {
-        Stable s = waitStable();
+        return respond(base, waitStable(), filled, requested, null);
+    }
+
+    /**
+     * Answers with a diff against {@code base} or a full snapshot of the stable tree, plus the
+     * nodes {@code matched} finds in it (with their refs).
+     */
+    private Reply respond(Tree base, Stable s, Node filled, String requested, Selector matched)
+            throws JSONException {
         refs.assign(s.tree);
         JSONObject json = ok(s.stable);
         if (filled != null && !filled.password) {
             putFillResult(json, s.tree, filled, requested);
+        }
+        if (matched != null) {
+            JSONArray nodes = new JSONArray();
+            for (Node n : matched.find(s.tree)) {
+                nodes.put(n.toJson());
+            }
+            json.put("matches", nodes);
         }
         Diff diff = null;
         if (base == null) {
@@ -342,7 +524,7 @@ final class Commands {
                 latest = cur;
                 if (base != null && cur.sameAs(base)) {
                     if (now - since >= STABLE_MS) {
-                        return new Stable(cur, true);
+                        return new Stable(cur, true, null);
                     }
                 } else {
                     base = cur;
@@ -351,7 +533,7 @@ final class Commands {
             }
             if (now >= deadline) {
                 if (latest != null) {
-                    return new Stable(latest, false);
+                    return new Stable(latest, false, cur == null ? lastError : null);
                 }
                 throw lastError;
             }
@@ -368,50 +550,91 @@ final class Commands {
         return screen.read();
     }
 
+    private static boolean namesTarget(JSONObject req) {
+        return req.has("ref") || req.has("sel");
+    }
+
+    /** The confirmed node a request names by ref or by selector. */
+    private Target target(JSONObject req) throws AdbxError {
+        if (req.has("ref") && req.has("sel")) {
+            throw new AdbxError("bad_request", "give ref or sel, not both");
+        }
+        if (req.has("sel")) {
+            return find(Selector.from(req, "sel"));
+        }
+        String ref = stringField(req, "ref");
+        return check(new Target(refs.lookup(ref), "@" + ref));
+    }
+
     /**
-     * Re-checks a ref before acting on it, by the same rules that printed it: still on screen,
+     * A selector is matched on a fresh read, not the delivered tree, so no snapshot is needed
+     * first. Only a single match is acted on; there is no guessing among several.
+     */
+    private Target find(Selector sel) throws AdbxError {
+        Tree tree = read();
+        List<Node> found = sel.find(tree);
+        // Part of a partial tree could not be read: a match there is unknown.
+        String partial = tree.partial() ? " (part of the screen could not be read)" : "";
+        if (found.isEmpty()) {
+            throw new AdbxError("not_found", sel + " matches nothing on screen" + partial);
+        }
+        if (found.size() > 1) {
+            throw new AdbxError("ambiguous", sel + " matches " + found.size()
+                    + " elements; use a more specific selector, or an @ref from snapshot");
+        }
+        if (tree.partial()) {
+            throw new AdbxError("ambiguous", sel + " matches 1 element, but part of the screen could not"
+                    + " be read and may hold another; use an @ref from snapshot");
+        }
+        return check(new Target(found.get(0), sel.toString()));
+    }
+
+    /**
+     * Re-checks a target before acting on it, by the same rules that printed it: still on screen,
      * same content, enabled.
      */
-    private Node confirm(String ref) throws AdbxError {
-        Node node = refs.lookup(ref);
-        AccessibilityNodeInfo info = node.info;
+    private Target check(Target t) throws AdbxError {
+        // refresh() bypasses the cache only for this node; merged children come from the cache,
+        // which the read that found the target has just filled.
+        automation.clearCache();
+        AccessibilityNodeInfo info = t.node.info;
         if (!info.refresh()) {
-            throw new AdbxError("stale_ref", "@" + ref + " is no longer on screen; run snapshot again");
+            throw new AdbxError("stale_ref", t.label + " is no longer on screen; run snapshot again");
         }
         Content c = Content.of(info);
-        if (c.partial || !node.shows(c)) {
-            throw new AdbxError("target_changed", "@" + ref + " content changed since last snapshot; run snapshot again");
+        if (c.partial || !t.node.shows(c)) {
+            throw new AdbxError("target_changed", t.label + " content changed since it was read; run snapshot again");
         }
         // Same rule as the [disabled] flag: enabled means nothing on a plain text node.
         if (c.interactive && !info.isEnabled()) {
-            throw new AdbxError("disabled", "@" + ref + " is disabled");
+            throw new AdbxError("disabled", t.label + " is disabled");
         }
-        return node;
+        return t;
     }
 
     /**
-     * The ref's window, which must still exist and be the focused window or one above it: the
+     * The target's window, which must still exist and be the focused window or one above it: the
      * windows the agent sees. A window that dropped behind a newly focused one counts as covered.
      */
-    private static Win targetWindow(Node node, List<Win> all) throws AdbxError {
+    private static Win targetWindow(Target t, List<Win> all) throws AdbxError {
         int focused = Screen.focusedIndex(all);
         for (int i = 0; i < all.size(); i++) {
             Win w = all.get(i);
-            if (w.id != node.windowId) {
+            if (w.id != t.node.windowId) {
                 continue;
             }
             if (i > focused) {
-                throw new AdbxError("covered", "@" + node.ref + " is behind the focused window; run snapshot again");
+                throw new AdbxError("covered", t.label + " is behind the focused window; run snapshot again");
             }
             return w;
         }
-        throw new AdbxError("stale_ref", "@" + node.ref + " window is gone; run snapshot again");
+        throw new AdbxError("stale_ref", t.label + " window is gone; run snapshot again");
     }
 
-    private Point tapPoint(Node node) throws AdbxError {
-        Region region = visibleRegion(node);
+    private Point tapPoint(Target t) throws AdbxError {
+        Region region = visibleRegion(t);
         Rect bounds = new Rect();
-        node.info.getBoundsInScreen(bounds);
+        t.node.info.getBoundsInScreen(bounds);
         if (region.contains(bounds.centerX(), bounds.centerY())) {
             return new Point(bounds.centerX(), bounds.centerY());
         }
@@ -419,31 +642,40 @@ final class Commands {
         return new Point(largest.centerX(), largest.centerY());
     }
 
-    /** Visible region of a confirmed node with current window positions; never empty. */
-    private Region visibleRegion(Node node) throws AdbxError {
+    /** Visible region of a confirmed target with current window positions; never empty. */
+    private Region visibleRegion(Target t) throws AdbxError {
         Rect size = screen.size();
         List<Win> all = screen.windows(size);
-        Win win = targetWindow(node, all);
-        if (!node.info.isVisibleToUser()) {
-            throw new AdbxError("not_visible", "@" + node.ref + " is not visible");
+        Win win = targetWindow(t, all);
+        AccessibilityNodeInfo info = t.node.info;
+        if (!info.isVisibleToUser()) {
+            throw new AdbxError("not_visible", t.label + " is not visible");
         }
         Rect bounds = new Rect();
-        node.info.getBoundsInScreen(bounds);
+        info.getBoundsInScreen(bounds);
         Region region = Screen.visible(bounds, win, all, size);
         if (region.isEmpty()) {
             if (Screen.inWindow(bounds, win, size).isEmpty()) {
-                throw new AdbxError("not_visible", "@" + node.ref + " has no visible area");
+                throw new AdbxError("not_visible", t.label + " has no visible area");
             }
-            throw new AdbxError("covered", "@" + node.ref + " is covered by another window");
+            throw new AdbxError("covered", t.label + " is covered by another window");
         }
         return region;
     }
 
-    /** Visible region of the focused window, for a scroll without a ref. */
+    /** Visible region of the focused window, for a scroll without a target. */
     private Region focusedRegion() throws AdbxError {
+        return focusedRegion(null);
+    }
+
+    /** As {@link #focusedRegion()}; with {@code expectId}, the focused window must still be it. */
+    private Region focusedRegion(Integer expectId) throws AdbxError {
         Rect size = screen.size();
         List<Win> all = screen.windows(size);
         Win w = all.get(Screen.focusedIndex(all));
+        if (expectId != null && w.id != expectId) {
+            throw new AdbxError("page_changed", "the focused window changed before the next swipe; run snapshot");
+        }
         return Screen.visible(w.bounds, w, all, size);
     }
 
@@ -464,7 +696,7 @@ final class Commands {
      * by top; a floating button splits a band, so no single rectangle may span the list, but a
      * line beside the button can. Candidates are the region's center x, then each piece's center.
      */
-    private static Column tallestColumn(Region region) {
+    private static Track tallestColumn(Region region) {
         List<Rect> pieces = new ArrayList<>();
         RegionIterator it = new RegionIterator(region);
         Rect r = new Rect();
@@ -476,7 +708,7 @@ final class Commands {
         for (Rect p : pieces) {
             xs.add(p.centerX());
         }
-        Column best = new Column();
+        Track best = new Track();
         for (int x : xs) {
             int top = 0;
             int bottom = Integer.MIN_VALUE;
@@ -488,14 +720,36 @@ final class Commands {
                     top = p.top;
                 }
                 bottom = p.bottom;
-                if (bottom - top > best.height()) {
-                    best.x = x;
-                    best.top = top;
-                    best.bottom = bottom;
+                if (bottom - top > best.length()) {
+                    best.cross = x;
+                    best.start = top;
+                    best.end = bottom;
                 }
             }
         }
         return best;
+    }
+
+    /**
+     * The widest piece of the region. Pieces in one band never touch (the region merges them), so
+     * a horizontal line stays inside one piece.
+     */
+    private static Track widestRow(Region region) {
+        Track best = new Track();
+        RegionIterator it = new RegionIterator(region);
+        Rect r = new Rect();
+        while (it.next(r)) {
+            if (r.width() > best.length()) {
+                best.cross = r.centerY();
+                best.start = r.left;
+                best.end = r.right;
+            }
+        }
+        return best;
+    }
+
+    private static String count(int n, String noun) {
+        return n + " " + noun + (n == 1 ? "" : "s");
     }
 
     private static String stringField(JSONObject req, String name) throws AdbxError {
@@ -504,6 +758,17 @@ final class Commands {
             throw new AdbxError("bad_request", "missing string field " + name);
         }
         return (String) value;
+    }
+
+    private static boolean boolField(JSONObject req, String name) throws AdbxError {
+        Object value = req.opt(name);
+        if (value == null) {
+            return false;
+        }
+        if (!(value instanceof Boolean)) {
+            throw new AdbxError("bad_request", name + " must be a boolean");
+        }
+        return (Boolean) value;
     }
 
     private static int intField(JSONObject req, String name) throws AdbxError {

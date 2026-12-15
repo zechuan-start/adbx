@@ -1,5 +1,6 @@
 package adbx;
 
+import android.graphics.Rect;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import org.json.JSONArray;
@@ -26,6 +27,8 @@ final class Node {
     final String rid;
     final boolean password;
     final List<String> flags;
+    /** Screen bounds at read time (clipped to what is visible). */
+    final Rect bounds = new Rect();
     String ref;
 
     Node(AccessibilityNodeInfo info, int windowId, Node parent, int depth, Content c,
@@ -40,6 +43,7 @@ final class Node {
         this.rid = c.rid;
         this.password = c.password;
         this.flags = flags;
+        info.getBoundsInScreen(bounds);
     }
 
     /** The element still shows what the snapshot showed; position may differ. */

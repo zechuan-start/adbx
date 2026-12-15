@@ -43,13 +43,15 @@ final class Input {
         }
     }
 
-    void swipe(int x, int fromY, int toY) throws AdbxError {
+    void swipe(int fromX, int fromY, int toX, int toY) throws AdbxError {
         long down = SystemClock.uptimeMillis();
-        send(touch(down, down, MotionEvent.ACTION_DOWN, x, fromY));
+        send(touch(down, down, MotionEvent.ACTION_DOWN, fromX, fromY));
+        int x = fromX;
         int y = fromY;
         try {
             for (int i = 1; i <= SWIPE_STEPS; i++) {
                 SystemClock.sleep(SWIPE_MS / SWIPE_STEPS);
+                x = fromX + (toX - fromX) * i / SWIPE_STEPS;
                 y = fromY + (toY - fromY) * i / SWIPE_STEPS;
                 send(touch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x, y));
             }

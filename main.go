@@ -15,16 +15,32 @@ import (
 
 const commandTimeout = 30 * time.Second
 
+// wait polls up to maxWaitTimeout, then may wait up to 5 s more for a stable screen: together
+// they stay inside commandTimeout. The server enforces the same limit.
+const (
+	defaultWaitTimeout = 10 * time.Second
+	maxWaitTimeout     = 20 * time.Second
+)
+
 const usageText = `usage: adbx [-s SERIAL] <command> [args]
 
 commands:
-  open [--idle 10m]          push and start the server (reuse it if already running)
-  snapshot [--full]          print the screen as text; elements get @refs
-  tap [--long] @ref | X Y    tap an element or a point, then print what changed
-  scroll [@ref] up|down      swipe inside an element (or the screen), then print what changed
-  fill @ref TEXT             replace the text of an input ("" clears it)
-  key back|enter|home        press a key, then print what changed
-  close                      stop the server and release UiAutomation
+  open [--idle 10m]              push and start the server (reuse it if already running)
+  snapshot [--full]              print the screen as text; elements get @refs
+  tap [--long] TARGET | X Y      tap an element or a point, then print what changed
+  scroll [TARGET] DIR [--until SEL]
+                                 swipe inside an element (or the screen) toward DIR: up, down,
+                                 left or right; --until repeats until SEL is on screen
+  fill TARGET TEXT               replace the text of an input ("" clears it)
+  wait [--gone] [--timeout 10s] SEL
+                                 wait until SEL is on screen (--gone: until it is not), then
+                                 print what changed
+  key back|enter|home            press a key, then print what changed
+  close                          stop the server and release UiAutomation
+
+TARGET: @ref from the last output, or SEL
+SEL: text=TEXT (text or description equals TEXT), text~=TEXT (contains TEXT),
+     id=NAME (resource id, as shown after #)
 
 device: -s SERIAL, else $ANDROID_SERIAL, else the only connected device`
 
@@ -119,7 +135,7 @@ func parse(cmd string, args []string) (runner, error) {
 	switch cmd {
 	case "open":
 		idle := 600
-		pos, err := valueFlags(args, "--idle", func(value string) error {
+		pos, err := flagSpec{values: map[string]func(string) error{"--idle": func(value string) error {
 			d, err := time.ParseDuration(value)
 			if err != nil || d < 0 || d%time.Second != 0 {
 				return &usageError{msg: "--idle needs a whole number of seconds like 10m, 90s or 0"}
@@ -129,7 +145,7 @@ func parse(cmd string, args []string) (runner, error) {
 			}
 			idle = int(d / time.Second)
 			return nil
-		})
+		}}}.split(args)
 		if err != nil {
 			return nil, err
 		}
@@ -144,7 +160,7 @@ func parse(cmd string, args []string) (runner, error) {
 		return cmdClose, nil
 	case "snapshot":
 		full := false
-		pos, err := boolFlags(args, map[string]*bool{"--full": &full})
+		pos, err := flagSpec{bools: map[string]*bool{"--full": &full}}.split(args)
 		if err != nil {
 			return nil, err
 		}
@@ -152,26 +168,33 @@ func parse(cmd string, args []string) (runner, error) {
 			return nil, &usageError{msg: "snapshot takes no arguments"}
 		}
 		return func(ctx context.Context, d *device) error {
-			return request(ctx, d, map[string]any{"cmd": "snapshot"}, full, true)
+			return request(ctx, d, map[string]any{"cmd": "snapshot"}, full)
 		}, nil
 	case "tap":
 		return parseTap(args)
 	case "scroll":
 		return parseScroll(args)
 	case "fill":
+		// No flag parsing: the text may start with "--".
 		if len(args) != 2 {
-			return nil, &usageError{msg: `fill needs @ref and TEXT (use "" to clear)`}
+			return nil, &usageError{msg: `fill needs TARGET and TEXT (use "" to clear)`}
 		}
-		ref, err := parseRef(args[0])
+		req := map[string]any{"cmd": "fill", "text": args[1]}
+		if err := parseTarget(args[0], req); err != nil {
+			return nil, err
+		}
+		return send(req), nil
+	case "wait":
+		req, err := waitRequest(args)
 		if err != nil {
 			return nil, err
 		}
-		return action(map[string]any{"cmd": "fill", "ref": ref, "text": args[1]}), nil
+		return send(req), nil
 	case "key":
 		if len(args) != 1 || (args[0] != "back" && args[0] != "enter" && args[0] != "home") {
 			return nil, &usageError{msg: "key needs back, enter or home"}
 		}
-		return action(map[string]any{"cmd": "key", "key": args[0]}), nil
+		return send(map[string]any{"cmd": "key", "key": args[0]}), nil
 	default:
 		return nil, &usageError{msg: "unknown command " + strconv.Quote(cmd)}
 	}
@@ -179,7 +202,7 @@ func parse(cmd string, args []string) (runner, error) {
 
 func parseTap(args []string) (runner, error) {
 	long := false
-	pos, err := boolFlags(args, map[string]*bool{"--long": &long})
+	pos, err := flagSpec{bools: map[string]*bool{"--long": &long}}.split(args)
 	if err != nil {
 		return nil, err
 	}
@@ -189,99 +212,180 @@ func parseTap(args []string) (runner, error) {
 	}
 	switch len(pos) {
 	case 1:
-		ref, err := parseRef(pos[0])
-		if err != nil {
+		if err := parseTarget(pos[0], req); err != nil {
 			return nil, err
 		}
-		req["ref"] = ref
 	case 2:
 		x, errX := strconv.Atoi(pos[0])
 		y, errY := strconv.Atoi(pos[1])
 		if errX != nil || errY != nil || x < 0 || y < 0 {
-			return nil, &usageError{msg: "tap needs @ref or two non-negative integers X Y"}
+			return nil, &usageError{msg: "tap needs TARGET or two non-negative integers X Y"}
 		}
 		req["x"], req["y"] = x, y
 	default:
-		return nil, &usageError{msg: "tap needs @ref or X Y"}
+		return nil, &usageError{msg: "tap needs TARGET or X Y"}
 	}
-	return action(req), nil
+	return send(req), nil
 }
 
 func parseScroll(args []string) (runner, error) {
 	req := map[string]any{"cmd": "scroll"}
-	switch len(args) {
+	pos, err := flagSpec{values: map[string]func(string) error{"--until": func(value string) error {
+		sel, ok := parseSelector(value)
+		if !ok {
+			return &usageError{msg: "--until needs " + selectorSyntax + ", got " + strconv.Quote(value)}
+		}
+		req["until"] = sel
+		return nil
+	}}}.split(args)
+	if err != nil {
+		return nil, err
+	}
+	switch len(pos) {
 	case 1:
 	case 2:
-		ref, err := parseRef(args[0])
-		if err != nil {
+		if err := parseTarget(pos[0], req); err != nil {
 			return nil, err
 		}
-		req["ref"] = ref
-		args = args[1:]
+		pos = pos[1:]
 	default:
-		return nil, &usageError{msg: "scroll needs [@ref] up|down"}
+		return nil, &usageError{msg: "scroll needs [TARGET] up|down|left|right"}
 	}
-	if args[0] != "up" && args[0] != "down" {
-		return nil, &usageError{msg: "scroll direction must be up or down"}
+	switch pos[0] {
+	case "up", "down", "left", "right":
+		req["dir"] = pos[0]
+	default:
+		return nil, &usageError{msg: "scroll direction must be up, down, left or right"}
 	}
-	req["dir"] = args[0]
-	return action(req), nil
+	return send(req), nil
 }
 
-func parseRef(s string) (string, error) {
-	ref, ok := strings.CutPrefix(s, "@")
-	if !ok || ref == "" {
-		return "", &usageError{msg: "expected @ref, got " + strconv.Quote(s)}
+func waitRequest(args []string) (map[string]any, error) {
+	gone := false
+	timeout := defaultWaitTimeout
+	pos, err := flagSpec{
+		bools: map[string]*bool{"--gone": &gone},
+		values: map[string]func(string) error{"--timeout": func(value string) error {
+			d, err := time.ParseDuration(value)
+			if err != nil || d < time.Millisecond || d > maxWaitTimeout || d%time.Millisecond != 0 {
+				return &usageError{msg: fmt.Sprintf("--timeout needs a duration from 1ms to %s, like 5s", maxWaitTimeout)}
+			}
+			timeout = d
+			return nil
+		}},
+	}.split(args)
+	if err != nil {
+		return nil, err
 	}
-	return ref, nil
+	if len(pos) != 1 {
+		return nil, &usageError{msg: "wait needs one " + selectorSyntax}
+	}
+	sel, ok := parseSelector(pos[0])
+	if !ok {
+		return nil, &usageError{msg: "wait needs " + selectorSyntax + ", got " + strconv.Quote(pos[0])}
+	}
+	req := map[string]any{"cmd": "wait", "sel": sel, "timeout_ms": int(timeout / time.Millisecond)}
+	if gone {
+		req["gone"] = true
+	}
+	return req, nil
 }
 
-func action(req map[string]any) runner {
-	return func(ctx context.Context, d *device) error { return request(ctx, d, req, false, false) }
+const selectorSyntax = "a selector text=TEXT, text~=TEXT or id=NAME"
+
+// parseTarget puts an @ref or a selector into the request fields that name a target.
+func parseTarget(s string, req map[string]any) error {
+	if ref, ok := strings.CutPrefix(s, "@"); ok {
+		if ref == "" {
+			return &usageError{msg: "expected @ref, got " + strconv.Quote(s)}
+		}
+		req["ref"] = ref
+		return nil
+	}
+	sel, ok := parseSelector(s)
+	if !ok {
+		return &usageError{msg: "expected @ref or " + selectorSyntax + ", got " + strconv.Quote(s)}
+	}
+	req["sel"] = sel
+	return nil
 }
 
-func request(ctx context.Context, d *device, req map[string]any, full, isSnapshot bool) error {
+// parseSelector turns text=TEXT, text~=TEXT or id=NAME into the protocol object. Matching is the
+// server's job.
+func parseSelector(s string) (map[string]string, bool) {
+	forms := []struct{ prefix, key string }{{"text~=", "text_contains"}, {"text=", "text"}, {"id=", "id"}}
+	for _, f := range forms {
+		if value, ok := strings.CutPrefix(s, f.prefix); ok {
+			return map[string]string{f.key: value}, value != ""
+		}
+	}
+	return nil, false
+}
+
+func send(req map[string]any) runner {
+	return func(ctx context.Context, d *device) error { return request(ctx, d, req, false) }
+}
+
+// request sends one snapshot, action or wait request and prints the result. The request carries
+// the embedded dex's sha256: a server of another version refuses it instead of ignoring fields it
+// does not know.
+func request(ctx context.Context, d *device, req map[string]any, full bool) error {
+	want := expectFor(req)
+	req["sha256"] = serverSHA
 	resp, err := call(ctx, d, req)
 	if err != nil {
 		return err
 	}
-	if err := checkResult(resp, isSnapshot); err != nil {
+	if err := checkResult(resp, want); err != nil {
 		return err
 	}
-	if err := (&formatter{w: os.Stdout, full: full}).result(resp, isSnapshot); err != nil {
-		return &cliError{code: "internal", message: "writing output: " + err.Error(), dispatched: !isSnapshot}
+	if err := (&formatter{w: os.Stdout, full: full}).result(resp, want.snapshot); err != nil {
+		return &cliError{code: "internal", message: "writing output: " + err.Error(), dispatched: want.acts}
 	}
 	return nil
 }
 
-// boolFlags pulls the given boolean flags out of args, wherever they are.
-func boolFlags(args []string, known map[string]*bool) ([]string, error) {
-	var pos []string
-	for _, a := range args {
-		if p, ok := known[a]; ok {
-			*p = true
-			continue
-		}
-		if strings.HasPrefix(a, "--") {
-			return nil, &usageError{msg: "unknown flag " + a}
-		}
-		pos = append(pos, a)
-	}
-	return pos, nil
+// expect is what a successful response to a request must hold.
+type expect struct {
+	snapshot bool // windows and no view
+	acts     bool // an action: a failure from here on may have run it
+	matches  bool // wait (not --gone) and scroll --until: at least one match
 }
 
-// valueFlags pulls one valued flag (--name value or --name=value) out of args.
-func valueFlags(args []string, flag string, set func(value string) error) ([]string, error) {
+func expectFor(req map[string]any) expect {
+	cmd := req["cmd"].(string)
+	_, until := req["until"]
+	return expect{
+		snapshot: cmd == "snapshot",
+		acts:     isAction(cmd),
+		matches:  (cmd == "wait" && req["gone"] != true) || (cmd == "scroll" && until),
+	}
+}
+
+// flagSpec lists a command's flags: booleans, and flags with a value (--name value or
+// --name=value).
+type flagSpec struct {
+	bools  map[string]*bool
+	values map[string]func(value string) error
+}
+
+// split pulls the flags out of args, wherever they are, and returns the positional arguments.
+func (s flagSpec) split(args []string) ([]string, error) {
 	var pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		name, value, hasValue := strings.Cut(a, "=")
-		if name != flag {
-			if strings.HasPrefix(a, "--") {
-				return nil, &usageError{msg: "unknown flag " + a}
-			}
+		if !strings.HasPrefix(a, "--") {
 			pos = append(pos, a)
 			continue
+		}
+		name, value, hasValue := strings.Cut(a, "=")
+		if p, ok := s.bools[name]; ok && !hasValue {
+			*p = true
+			continue
+		}
+		set, ok := s.values[name]
+		if !ok {
+			return nil, &usageError{msg: "unknown flag " + a}
 		}
 		if !hasValue {
 			if i+1 >= len(args) {

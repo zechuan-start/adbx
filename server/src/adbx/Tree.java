@@ -68,6 +68,23 @@ final class Tree {
         return true;
     }
 
+    /**
+     * Same screen positions, for trees that are {@link #sameAs} each other. Stability ignores
+     * positions; telling whether a swipe moved anything does not.
+     */
+    boolean samePlaces(Tree o) {
+        for (int i = 0; i < windows.size(); i++) {
+            List<Node> a = windows.get(i).nodes;
+            List<Node> b = o.windows.get(i).nodes;
+            for (int j = 0; j < a.size(); j++) {
+                if (!a.get(j).bounds.equals(b.get(j).bounds)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     JSONArray toJson() throws JSONException {
         JSONArray array = new JSONArray();
         for (Win w : windows) {

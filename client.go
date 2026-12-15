@@ -32,6 +32,8 @@ type response struct {
 	FillActual    *string  `json:"fill_actual"`
 	// FillUnverified: the field was not in the stable tree, so the text was not read back.
 	FillUnverified bool `json:"fill_unverified"`
+	// Matches: what wait or scroll --until found, as nodes of the returned tree.
+	Matches []node `json:"matches"`
 }
 
 type toast struct {
@@ -103,14 +105,17 @@ func call(ctx context.Context, d *device, req map[string]any) (*response, error)
 	return &resp, nil
 }
 
-// checkResult rejects a successful snapshot or action response that lacks what the formatter
-// prints, so a malformed answer never reads as "no UI change".
-func checkResult(r *response, isSnapshot bool) error {
+// checkResult rejects a successful snapshot, action or wait response that lacks what the
+// formatter prints, so a malformed answer never reads as "no UI change".
+func checkResult(r *response, want expect) error {
 	bad := func(what string) error {
 		// An action response arrives only after the action ran.
-		return &cliError{code: "internal", message: "bad response from server: " + what, dispatched: !isSnapshot}
+		return &cliError{code: "internal", message: "bad response from server: " + what, dispatched: want.acts}
 	}
-	if isSnapshot {
+	if want.matches && len(r.Matches) == 0 {
+		return bad("no matches")
+	}
+	if want.snapshot {
 		if r.Windows == nil {
 			return bad("snapshot without windows")
 		}

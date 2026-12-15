@@ -11,12 +11,25 @@ func TestCheckResult(t *testing.T) {
 		{View: "tree", Windows: []window{}},
 		{View: "diff", Changes: []change{{Op: "move"}}},
 	}
+	action := expect{acts: true}
 	for _, r := range bad {
-		if err := checkResult(r, false); err == nil {
+		if err := checkResult(r, action); err == nil {
 			t.Errorf("checkResult(%+v) accepted", r)
 		} else if ce := err.(*cliError); ce.code != "internal" || !ce.dispatched {
 			t.Errorf("checkResult(%+v) = %v, want internal with dispatched", r, ce)
 		}
+	}
+	// wait injects nothing: a bad response must not claim the action may have run.
+	if err := checkResult(&response{View: "diff"}, expect{}); err == nil || err.(*cliError).dispatched {
+		t.Errorf("bad wait response gave %v, want internal without dispatched", err)
+	}
+	// A wait or scroll --until success without matches never reads as "no UI change".
+	if err := checkResult(&response{View: "diff", Changes: []change{}}, expect{matches: true}); err == nil {
+		t.Error("response without matches accepted")
+	}
+	found := &response{View: "diff", Changes: []change{}, Matches: []node{{Cls: "TextView"}}}
+	if err := checkResult(found, expect{matches: true}); err != nil {
+		t.Errorf("response with matches: %v", err)
 	}
 	good := []*response{
 		{View: "diff", Changes: []change{}},
@@ -25,12 +38,31 @@ func TestCheckResult(t *testing.T) {
 		{View: "page_changed", Windows: []window{}},
 	}
 	for _, r := range good {
-		if err := checkResult(r, false); err != nil {
+		if err := checkResult(r, action); err != nil {
 			t.Errorf("checkResult(%+v): %v", r, err)
 		}
 	}
-	if err := checkResult(&response{}, true); err == nil {
+	if err := checkResult(&response{}, expect{snapshot: true}); err == nil {
 		t.Error("snapshot without windows accepted")
+	}
+}
+
+func TestExpectFor(t *testing.T) {
+	cases := []struct {
+		req  map[string]any
+		want expect
+	}{
+		{map[string]any{"cmd": "snapshot"}, expect{snapshot: true}},
+		{map[string]any{"cmd": "tap", "ref": "a1"}, expect{acts: true}},
+		{map[string]any{"cmd": "scroll", "dir": "down"}, expect{acts: true}},
+		{map[string]any{"cmd": "scroll", "dir": "down", "until": map[string]string{"text": "a"}}, expect{acts: true, matches: true}},
+		{map[string]any{"cmd": "wait", "sel": map[string]string{"text": "a"}}, expect{matches: true}},
+		{map[string]any{"cmd": "wait", "sel": map[string]string{"text": "a"}, "gone": true}, expect{}},
+	}
+	for _, c := range cases {
+		if got := expectFor(c.req); got != c.want {
+			t.Errorf("expectFor(%v) = %+v, want %+v", c.req, got, c.want)
+		}
 	}
 }
 
