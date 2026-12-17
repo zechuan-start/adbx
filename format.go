@@ -22,8 +22,8 @@ func (f *formatter) line(s string) {
 	}
 }
 
-// result prints a snapshot, action or wait result: toasts, unstable, text check, matches, then
-// the view. It returns the first write error.
+// result prints a snapshot, action or wait result: toasts, unstable, text check, hidden input
+// field, matches, then the view. It returns the first write error.
 func (f *formatter) result(r *response, isSnapshot bool) error {
 	for _, t := range r.Toasts {
 		text := "<no text>"
@@ -43,6 +43,9 @@ func (f *formatter) result(r *response, isSnapshot bool) error {
 	}
 	if r.FillUnverified {
 		f.line("text not verified: field is no longer on screen")
+	}
+	if h := r.InputHidden; h != nil {
+		f.line(fmt.Sprintf("input not fully visible: %s (%d of %d px visible)", f.node(h.Node), h.VisiblePX, h.HeightPX))
 	}
 	for _, m := range r.Matches {
 		f.line("match " + f.node(m))

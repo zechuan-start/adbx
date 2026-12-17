@@ -50,6 +50,10 @@ only what changed, so one command is usually one round trip.
   - `page changed` followed by a full snapshot: a new page or dialog. Use the new refs.
   - `unstable`: the screen kept changing for 5 s (animation, video). The result is a best effort.
   - `toast "..." (package, 0.4s ago)`: a toast appeared.
+  - `input not fully visible: <element> (60 of 132 px visible)`: after a `tap` brought up the
+    keyboard or moved focus to another field, the focused input field is partly under the
+    keyboard or pushed out of view (no ref when wholly hidden). The page did not scroll the field
+    above the keyboard: report it as an app bug.
   - `match <element>`: what `wait` or `scroll --until` found.
 
 ## Targets

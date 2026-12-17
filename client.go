@@ -32,6 +32,9 @@ type response struct {
 	FillActual    *string  `json:"fill_actual"`
 	// FillUnverified: the field was not in the stable tree, so the text was not read back.
 	FillUnverified bool `json:"fill_unverified"`
+	// InputHidden: a tap brought up the keyboard or moved input focus, and the focused input
+	// field shows less than its full height.
+	InputHidden *inputHidden `json:"input_hidden"`
 	// Matches: what wait or scroll --until found, as nodes of the returned tree.
 	Matches []node `json:"matches"`
 
@@ -65,6 +68,12 @@ type node struct {
 	Desc  string   `json:"desc"`
 	Rid   string   `json:"rid"`
 	Flags []string `json:"flags"`
+}
+
+type inputHidden struct {
+	Node      node `json:"node"`
+	VisiblePX int  `json:"visible_px"`
+	HeightPX  int  `json:"height_px"`
 }
 
 type change struct {

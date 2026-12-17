@@ -253,6 +253,11 @@
 - `keyboard`: 看快照会输出的窗口 (焦点窗口和比它高的) 里有没有输入法窗口 (`AccessibilityWindowInfo.TYPE_INPUT_METHOD`), 输出 `keyboard shown` 或 `keyboard hidden`. 和快照里的 `# keyboard` 行, `keyboard hide` 之后的检查是同一个范围. 窗口列表和节点一样有缓存, 查之前先清. 找不到焦点窗口时报 `no_focused_window`, 不当成键盘没弹出. 不读控件树, 不改差异基准.
 - `keyboard hide`: 有输入法窗口时注入一次返回键 (键盘弹出时返回键先收键盘, 不退页面), 再等界面稳定; 稳定的树里还有键盘报 `keyboard_shown`. 没有键盘时不注入任何事件, 只等稳定后返回差异 (一般是 `no UI change`). 这是和 `key back` 的区别: 键盘已经收起时 `key back` 会退回上一页.
 - 查键盘和按返回键之间键盘自己收起了 (很少见), 返回键就会退页面, 结果会是 `page changed`.
+- 点输入框后检查有没有被键盘挡住 (`FocusedInput.java`). 点了输入框, 页面没把它滚到键盘上方, 下半截或整个输入框就看不见了; 测试时容易漏看, 快照里输入框整行不见时也没有任何提示, 所以 `tap` 主动报.
+  - 什么时候查: `tap` 前后各读一次焦点窗口里有输入焦点的可编辑节点 (`findFocus(FOCUS_INPUT)` 且 `isEditable`) 和盖在焦点窗口上的键盘窗口. 点击后有键盘, 并且点击前没有键盘或焦点换了输入框, 才检查, 也就是点的是输入框. 键盘一直在, 焦点没变的点击不查: agent 自己把输入框滚走后再点别处, 不报.
+  - 露出的高度: 节点的屏幕范围 (系统按父布局裁剪过, 页面随键盘缩短后被挤出一截的输入框会变矮) ∩ 所属窗口, 再减去键盘窗口 (窗口不随键盘缩短时, 输入框留在键盘下面); `isVisibleToUser` 为 false 算 0. 本身的高度用 `getBoundsInParent`: 已弃用, 但它就是 View 的 drawing rect, 不裁剪. 露出的高度小于本身的高度时, 响应多一个 `input_hidden`, 文字输出多一行 `input not fully visible`. 露出一部分时节点在树里, 带 ref. 整个看不见时没有 ref: 被挤出可见区的节点不在树里; 整个在键盘下面的, Android 15 上 `isVisibleToUser` 也是 false, 同样不在树里 (见 "真机验证").
+  - 只比高度: 键盘从下方挡. 只算键盘和裁剪, 其他窗口, 同一窗口里画在输入框上面的底栏和遮罩都不管, 无障碍信息也表达不了后者. 输入框有纵向缩放 (`scaleY` < 1) 时屏幕高度本来就比本身矮, 会误报; 业务页面的输入框基本不缩放.
+  - 每次 `tap` 多读两次焦点 (前后各一次窗口列表, 根节点和 `findFocus`).
 
 ### 截图
 
@@ -451,6 +456,7 @@ tap, scroll, fill, key, wait:
 {"ok":true,"stable":true,"toasts":[...],"toasts_dropped":0,"view":"full","windows":[...]}
 {"ok":true,"stable":true,"toasts":[...],"toasts_dropped":0,"view":"page_changed","windows":[...]}
 fill 读回不一致时多一个 "fill_actual":"...", 读不回来时多一个 "fill_unverified":true
+tap 后有焦点的输入框没完整露出时多一个 "input_hidden":{"node":{...},"visible_px":60,"height_px":132} (见 "键盘")
 wait (没有 gone) 和 scroll --until 多一个 "matches":[{...}], 是返回的这棵树里匹配的节点
 
 keyboard:
@@ -665,3 +671,11 @@ android.jar 和 d8 的版本在脚本里写死, 缺了直接报错, 不自动挑
 - `wait --gone` 的错误: 不带 `--gone` 的 `wait @ref` 退出码 2; 刷新头消失后再用它的 ref 报 `stale_ref`; 别的 server 的 ref 报 `stale_ref`; 还在屏幕上的列表 `--timeout 1s` 报 `wait_timeout: @mqi6 after 1000 ms: still on screen`; `snapshot --all` 里状态栏时钟的 ref 报 `bad_request ... is in a system layer`. 协议层: `ref` 和 `sel` 同时给, `ref` 不带 `gone`, `ref` 不是字符串, 都报 `bad_request`, 没有 `dispatched`.
 - 回归 (新版): `scroll down --until "text~=2024-12-06"` (8 s), `scroll up --to-end --max 30` (14 s, 回到顶部), `drag ... --hold 0s`, `swipe ... --duration 1s --hold 200ms`, `tap text=<单号>` 进详情页再 `key back`, 都正常. `pinch id=rv_list out` 打开了一个列表项的详情页, 旧版同样如此, 见 "手势".
 - 下拉刷新的通用性 (哔哩哔哩 `com.bilibili.app.in` 首页推荐, 同一天): 刷新控件是它自己的 `tv.danmaku.bili.widget.swiperefresh.SwipeRefreshLayout`, 刷新圈由布局自己画, 不是单独的控件 (`dumpsys activity top` 里没有对应的 View). 在顶部 `scroll id=recycler_view up` 时录屏, 按 200 ms 抽帧: 下拉开始约 0.4 s 后出现刷新圈, 转约 1 s, 约 1.6 s 时推荐整体换掉; 命令 3.1 s 返回, 输出是刷新后的完整快照, 没有刷新圈那一行, `wait --gone @ref` 用不上. 用 `input swipe` 下拉后马上 `snapshot`, 也是等稳定期间刷新就结束了 (2.6 s), 树里没有刷新相关的节点. 测试中 `input swipe` 在顶部甩动本身就是下拉, 推荐被刷新了多次.
+
+点输入框后的遮挡检查 (2026-12-17, 小米 2312DRAABC, Android 15, 业务 App A 的新建页: 滚动区里一列数量输入框, 页面随键盘缩短 (`adjustResize`)):
+
+- 本身的高度: 数量框 `dumpsys activity top` 里是 132 px 高, `getBoundsInParent` 读到的也是 132, 输入框被裁掉一截时也不变, 不裁剪这一点成立.
+- 正常的点击不报: 键盘收起时点屏幕底部 (会被键盘盖住的位置) 的数量框, 页面把它滚到键盘上方, 没有提示行; 键盘弹着时点另一个露出的数量框, 焦点换过去, 也没有提示行. 输入框下边正好贴着可见区下沿时不算被挡.
+- 不该查的点击不查: 键盘弹着, 有焦点的输入框已被滚出可见区, 再点一个文字标签, 输出 `no UI change`, 没有提示行.
+- 露出高度的计算: 这个页面上点输入框总会被滚到键盘上方, 造不出真被挡住的情况, 所以临时去掉 "什么时候查" 的条件, 点文字标签来触发检查 (验证后已恢复): 输入框被拖出可见区一截时输出 `input not fully visible: @gpl19 EditText "360" [focused] [long] (54 of 132 px visible)`; 整个滚出可见区时输出 `input not fully visible: EditText "360" (0 of 132 px visible)`, 没有 ref.
+- 真被键盘挡住: 临时把这个页面改成键盘弹出时不调整 (`adjustNothing`), 装到手机上后改回并重装. 键盘收起时点屏幕下方的数量框, 键盘弹出后输入框整个在键盘下面, 输出 `input not fully visible: EditText "1500" (0 of 132 px visible)`; 这时快照里键盘下面的控件整个都没有 (Android 15 上被键盘盖住的节点 `isVisibleToUser` 为 false), 所以也没有 ref. 把列表拖到一个数量框跨在键盘上沿再点, 输出 `input not fully visible: @fqo174 EditText "1600" [focused] [long] (73 of 132 px visible)`, 和截图一致 (输入框上沿约 1398 px, 键盘上沿约 1470 px).

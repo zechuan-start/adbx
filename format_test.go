@@ -95,6 +95,27 @@ page changed
 	}
 }
 
+func TestResultInputHidden(t *testing.T) {
+	cases := []struct {
+		h    inputHidden
+		want string
+	}{
+		{inputHidden{Node: node{Ref: "kqm17", Cls: "EditText", Text: "1600", Flags: []string{"focused"}}, VisiblePX: 60, HeightPX: 132},
+			`input not fully visible: @kqm17 EditText "1600" [focused] (60 of 132 px visible)`},
+		{inputHidden{Node: node{Cls: "EditText", Rid: "et_quantity"}, VisiblePX: 0, HeightPX: 132},
+			`input not fully visible: EditText #et_quantity (0 of 132 px visible)`},
+	}
+	for _, c := range cases {
+		var buf bytes.Buffer
+		h := c.h
+		(&formatter{w: &buf}).result(&response{Stable: true, InputHidden: &h, View: "diff", Changes: []change{}}, false)
+		want := c.want + "\nno UI change\n"
+		if buf.String() != want {
+			t.Errorf("got:\n%s\nwant:\n%s", buf.String(), want)
+		}
+	}
+}
+
 func TestParseArgs(t *testing.T) {
 	bad := [][]string{
 		{"tap"}, {"tap", "kqm1"}, {"tap", "1"}, {"tap", "text="}, {"tap", "label=登录"},

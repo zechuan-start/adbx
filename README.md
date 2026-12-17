@@ -187,7 +187,8 @@ doctor 不点击, 不按键, 但会短暂占用 UiAutomation, 不要和 `uiautom
 1. `toast "提交成功" (com.example.app, 1.2s ago)`: 上次输出之后出现的 toast, 不一定是这次动作引起的. 超过 20 条时加一行 `(3 earlier toasts dropped)`.
 2. `unstable`: 等了 5 s 界面还在变.
 3. `text differs: "..."` 或 `text not verified: field is no longer on screen`: 只有 `fill`.
-4. `match @kqm12 TextView "张三"`: `wait` 和 `scroll --until` 找到的控件.
+4. `input not fully visible: @kqm17 EditText "1600" [focused] (60 of 132 px visible)`: 只有 `tap`. 点击后键盘弹出, 或输入焦点换到了另一个输入框, 而有焦点的输入框没有完整露出: 下半截在键盘下面, 或整个被挤出了可见区. 括号里是露出的高度和输入框本身的高度. 整个看不见时那一行没有 ref. 只看键盘造成的遮挡, 页面里自己画的底栏, 遮罩压在输入框上不报.
+5. `match @kqm12 TextView "张三"`: `wait` 和 `scroll --until` 找到的控件.
 
 ```
 $ adbx tap @kqm9

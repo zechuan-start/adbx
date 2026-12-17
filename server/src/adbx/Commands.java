@@ -249,8 +249,15 @@ final class Commands {
         long hold = req.has("hold_ms") ? rangeField(req, "hold_ms", 1, MAX_GESTURE_MS) : Input.TAP_MS;
         Point point = point(req, "tap");
         Tree base = refs.delivered();
+        FocusedInput before = FocusedInput.read(windows());
         input.tap(point.x, point.y, hold);
-        return finish(base, null, null);
+        Settle.Result<Tree> s = settle.await(null);
+        Reply reply = respond(base, s, null, null, null);
+        FocusedInput after = FocusedInput.read(windows());
+        if (after.broughtUpSince(before)) {
+            after.putIfHidden(reply.json, s.value, screen.size());
+        }
+        return reply;
     }
 
     /**
